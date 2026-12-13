@@ -273,7 +273,6 @@ dependencies = [
  "ksni",
  "rand",
  "serde",
- "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -293,15 +292,12 @@ name = "bifrost-tests"
 version = "1.0.0"
 dependencies = [
  "bifrost-core",
- "bytes",
  "hex",
- "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
