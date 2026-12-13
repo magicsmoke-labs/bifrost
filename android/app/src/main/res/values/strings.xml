@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bifrost</string>
+    <string name="share_to_bifrost">Send to Bifrost</string>
+    <string name="notification_listener_label">Bifrost Notification Sync</string>
+    <string name="qs_tile_label">Bifrost Clip</string>
+    <string name="xposed_description">Allows Bifrost background clipboard access on Android 14/15+ without polling.</string>
+</resources>
