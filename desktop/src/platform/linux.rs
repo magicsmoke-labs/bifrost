@@ -29,7 +29,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 use x11rb::connection::Connection as X11Connection;
-use x11rb::protocol::xfixes::{self, ConnectionExt as XFixesExt, SelectionEventMask};
+use x11rb::protocol::xfixes::{self, SelectionEventMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, ConnectionExt as XProtoExt, CreateWindowAux, PropMode,
     SelectionNotifyEvent, Window, WindowClass,
