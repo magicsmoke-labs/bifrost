@@ -1,0 +1,16 @@
+/.toolchain/
+/target/
+**/target/
+/android/.gradle/
+/android/build/
+/android/**/build/
+/android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.part
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
