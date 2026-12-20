@@ -1,6 +1,6 @@
 use crate::crypto::sha256_hex;
 use crate::error::CoreError;
-use crate::protocol::{PacketPayload, MAX_CLIPBOARD_BYTES};
+use crate::protocol::{PacketPayload, DEFAULT_MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -54,10 +54,20 @@ pub fn compute_rgba_pixel_hash(width: u32, height: u32, rgba8: &[u8]) -> String 
     hex::encode(hasher.finalize())
 }
 
+fn clamp_max_bytes(max_bytes: usize) -> usize {
+    if max_bytes == 0 {
+        DEFAULT_MAX_CLIPBOARD_BYTES
+    } else {
+        max_bytes.min(MAX_CLIPBOARD_BYTES)
+    }
+}
+
 pub struct ClipboardTracker {
     local_device_id: String,
+    max_bytes: usize,
     lamport_clock: u64,
     current_state: Option<ClipboardStateEntry>,
+    current_payload: Option<ClipboardPayload>,
     recent_hashes: VecDeque<(String, Instant)>,
     alias_hashes: VecDeque<(String, Instant)>,
     suppression_ttl: Duration,
@@ -65,14 +75,28 @@ pub struct ClipboardTracker {
 
 impl ClipboardTracker {
     pub fn new(local_device_id: impl Into<String>) -> Self {
+        Self::with_max_bytes(local_device_id, DEFAULT_MAX_CLIPBOARD_BYTES)
+    }
+
+    pub fn with_max_bytes(local_device_id: impl Into<String>, max_bytes: usize) -> Self {
         Self {
             local_device_id: local_device_id.into(),
+            max_bytes: clamp_max_bytes(max_bytes),
             lamport_clock: 0,
             current_state: None,
+            current_payload: None,
             recent_hashes: VecDeque::new(),
             alias_hashes: VecDeque::new(),
             suppression_ttl: ECHO_SUPPRESSION_TTL,
         }
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = clamp_max_bytes(max_bytes);
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub fn current_lamport(&self) -> u64 {
@@ -81,6 +105,10 @@ impl ClipboardTracker {
 
     pub fn current_state(&self) -> Option<&ClipboardStateEntry> {
         self.current_state.as_ref()
+    }
+
+    pub fn current_payload(&self) -> Option<&ClipboardPayload> {
+        self.current_payload.as_ref()
     }
 
     pub fn tick_lamport(&mut self) -> u64 {
@@ -131,7 +159,7 @@ impl ClipboardTracker {
         bytes: Vec<u8>,
         pixel_alias_hash: Option<&str>,
     ) -> Option<(u64, PacketPayload)> {
-        if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_BYTES {
+        if bytes.is_empty() || bytes.len() > self.max_bytes {
             return None;
         }
 
@@ -162,12 +190,19 @@ impl ClipboardTracker {
             lamport_ts: ts,
             origin_id: self.local_device_id.clone(),
         });
+        let byte_len = bytes.len();
+        let data_b64 = BASE64_STD.encode(&bytes);
+        self.current_payload = Some(ClipboardPayload {
+            mime,
+            bytes,
+            sha256_hex: hash.clone(),
+        });
 
         let payload = PacketPayload::ClipboardUpdate {
             mime_type: mime.as_str().to_string(),
             sha256: hash,
-            byte_len: bytes.len(),
-            data_b64: BASE64_STD.encode(&bytes),
+            byte_len,
+            data_b64,
         };
 
         Some((ts, payload))
@@ -201,10 +236,10 @@ impl ClipboardTracker {
             CoreError::ProtocolViolation(format!("unsupported clipboard mime_type: {mime_type}"))
         })?;
 
-        if byte_len > MAX_CLIPBOARD_BYTES {
+        if byte_len > self.max_bytes {
             return Err(CoreError::PayloadTooLarge {
                 size: byte_len,
-                max: MAX_CLIPBOARD_BYTES,
+                max: self.max_bytes,
             });
         }
 
@@ -212,10 +247,10 @@ impl ClipboardTracker {
             CoreError::ProtocolViolation(format!("invalid base64 in clipboard_update: {e}"))
         })?;
 
-        if decoded.len() > MAX_CLIPBOARD_BYTES {
+        if decoded.len() > self.max_bytes {
             return Err(CoreError::PayloadTooLarge {
                 size: decoded.len(),
-                max: MAX_CLIPBOARD_BYTES,
+                max: self.max_bytes,
             });
         }
 
@@ -253,6 +288,13 @@ impl ClipboardTracker {
                     origin_id: origin_id.to_string(),
                 });
             }
+            if self.current_payload.is_none() {
+                self.current_payload = Some(ClipboardPayload {
+                    mime,
+                    bytes: decoded,
+                    sha256_hex: sha256.clone(),
+                });
+            }
             return Ok(None);
         }
 
@@ -265,11 +307,13 @@ impl ClipboardTracker {
                 lamport_ts: remote_lamport_ts,
                 origin_id: origin_id.to_string(),
             });
-            return Ok(Some(ClipboardPayload {
+            let clip = ClipboardPayload {
                 mime,
                 bytes: decoded,
                 sha256_hex: sha256.clone(),
-            }));
+            };
+            self.current_payload = Some(clip.clone());
+            return Ok(Some(clip));
         }
 
         Ok(None)
@@ -283,11 +327,17 @@ mod tests {
     #[test]
     fn local_change_suppresses_duplicates_and_oversized() {
         let mut tracker = ClipboardTracker::new("dev-a");
+        assert_eq!(tracker.max_bytes(), DEFAULT_MAX_CLIPBOARD_BYTES);
+        assert!(tracker.current_payload().is_none());
+
         assert!(tracker
             .on_local_change(ClipboardMime::PlainText, vec![])
             .is_none());
         assert!(tracker
-            .on_local_change(ClipboardMime::PlainText, vec![0u8; MAX_CLIPBOARD_BYTES + 1])
+            .on_local_change(
+                ClipboardMime::PlainText,
+                vec![0u8; DEFAULT_MAX_CLIPBOARD_BYTES + 1]
+            )
             .is_none());
 
         let (ts1, payload1) = tracker
@@ -295,13 +345,51 @@ mod tests {
             .unwrap();
         assert_eq!(ts1, 1);
         assert_eq!(tracker.current_lamport(), 1);
-        assert!(matches!(payload1, PacketPayload::ClipboardUpdate { byte_len: 5, .. }));
+        assert!(matches!(
+            payload1,
+            PacketPayload::ClipboardUpdate { byte_len: 5, .. }
+        ));
+        assert_eq!(tracker.current_payload().unwrap().bytes, b"hello");
 
         // Immediate repeat suppressed without advancing Lamport clock
         assert!(tracker
             .on_local_change(ClipboardMime::PlainText, b"hello".to_vec())
             .is_none());
         assert_eq!(tracker.current_lamport(), 1);
+    }
+
+    #[test]
+    fn configurable_max_bytes_and_16mib_payload_supported() {
+        let mut tracker = ClipboardTracker::with_max_bytes("dev-a", 16 * 1024 * 1024);
+        assert_eq!(tracker.max_bytes(), 16 * 1024 * 1024);
+
+        let large = vec![0x42u8; 16 * 1024 * 1024];
+        let (_ts, payload) = tracker
+            .on_local_change(ClipboardMime::ImagePng, large.clone())
+            .unwrap();
+        assert_eq!(tracker.current_payload().unwrap().bytes.len(), 16 * 1024 * 1024);
+        assert!(matches!(
+            payload,
+            PacketPayload::ClipboardUpdate {
+                byte_len: 16_777_216,
+                ..
+            }
+        ));
+
+        // Clamps above MAX_CLIPBOARD_BYTES
+        tracker.set_max_bytes(MAX_CLIPBOARD_BYTES * 2);
+        assert_eq!(tracker.max_bytes(), MAX_CLIPBOARD_BYTES);
+
+        // Lowering max_bytes rejects larger remote updates
+        tracker.set_max_bytes(1024);
+        assert_eq!(tracker.max_bytes(), 1024);
+        assert!(matches!(
+            tracker.on_remote_update("dev-b", 10, &payload),
+            Err(CoreError::PayloadTooLarge {
+                size: 16_777_216,
+                max: 1024
+            })
+        ));
     }
 
     #[test]
@@ -320,6 +408,7 @@ mod tests {
         assert_eq!(applied.mime, ClipboardMime::ImagePng);
         assert_eq!(applied.bytes, b"fake-png-bytes-1");
         assert_eq!(node_b.current_lamport(), 2);
+        assert_eq!(node_b.current_payload().unwrap().bytes, b"fake-png-bytes-1");
 
         // Register RGBA pixel alias (simulating OS re-encoding PNG)
         let rgba_alias = compute_rgba_pixel_hash(2, 2, &[255u8; 16]);

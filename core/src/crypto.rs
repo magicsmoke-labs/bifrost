@@ -1,5 +1,8 @@
 use crate::error::CoreError;
-use crate::protocol::{FRAME_KIND_CONTROL, FRAME_KIND_FILE_CHUNK, MAX_FRAME_BYTES};
+use crate::protocol::{
+    FRAME_KIND_CAMERA_FRAME, FRAME_KIND_CONTROL, FRAME_KIND_FILE_CHUNK, FRAME_KIND_SCREEN_FRAME,
+    MAX_FRAME_BYTES,
+};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
@@ -270,7 +273,13 @@ impl FrameOpener {
         }
 
         let frame_kind = plaintext[0];
-        if frame_kind != FRAME_KIND_CONTROL && frame_kind != FRAME_KIND_FILE_CHUNK {
+        if !matches!(
+            frame_kind,
+            FRAME_KIND_CONTROL
+                | FRAME_KIND_FILE_CHUNK
+                | FRAME_KIND_SCREEN_FRAME
+                | FRAME_KIND_CAMERA_FRAME
+        ) {
             return Err(CoreError::ProtocolViolation(format!(
                 "unknown frame kind: 0x{frame_kind:02x}"
             )));
@@ -542,6 +551,18 @@ mod tests {
         assert_eq!(
             server.open_frame(&f1).unwrap(),
             (FRAME_KIND_FILE_CHUNK, b"second".to_vec())
+        );
+
+        // v2 video frame kinds (0x03 screen, 0x04 camera) accepted
+        let f2 = client.seal_frame(FRAME_KIND_SCREEN_FRAME, b"screen").unwrap();
+        assert_eq!(
+            server.open_frame(&f2).unwrap(),
+            (FRAME_KIND_SCREEN_FRAME, b"screen".to_vec())
+        );
+        let f3 = client.seal_frame(FRAME_KIND_CAMERA_FRAME, b"camera").unwrap();
+        assert_eq!(
+            server.open_frame(&f3).unwrap(),
+            (FRAME_KIND_CAMERA_FRAME, b"camera".to_vec())
         );
 
         // Unknown frame_kind rejected

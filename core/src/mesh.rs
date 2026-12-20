@@ -6,39 +6,56 @@ use crate::crypto::{
 };
 use crate::error::CoreError;
 use crate::protocol::{
-    current_unix_ms, FileChunkFrame, HandshakeMessage, PacketEnvelope, PacketPayload, PlatformKind,
+    classify_endpoint_transport, classify_ip_transport, current_unix_ms, FileChunkFrame,
+    HandshakeMessage, PacketEnvelope, PacketPayload, PlatformKind, TransportKind, VideoStreamFrame,
     CLOSE_CODE_AUTH_FAILED, CLOSE_CODE_DUPLICATE_PEER, CLOSE_CODE_PROTOCOL_VIOLATION,
-    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_HOPS, FILE_CHUNK_HEADER_LEN, FRAME_KIND_CONTROL,
-    FRAME_KIND_FILE_CHUNK, MAX_FRAME_BYTES, PROTOCOL_VERSION, WS_PATH,
+    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_CLIPBOARD_BYTES, DEFAULT_MAX_HOPS, FILE_CHUNK_HEADER_LEN,
+    FRAME_KIND_CAMERA_FRAME, FRAME_KIND_CONTROL, FRAME_KIND_FILE_CHUNK, FRAME_KIND_SCREEN_FRAME,
+    MAX_CLIPBOARD_BYTES, MAX_FRAME_BYTES, PROTOCOL_VERSION, VIDEO_FRAME_HEADER_LEN, WS_PATH,
 };
 use crate::transfer::{prepare_file_offer, sanitize_filename, CompletedFile, IncomingTransferManager};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
+use socket2::{SockRef, TcpKeepalive};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{accept_hdr_async_with_config, connect_async_with_config, WebSocketStream};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config, client_async_with_config, connect_async_with_config,
+    WebSocketStream,
+};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const PONG_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TAILSCALE_STAGGER_DELAY: Duration = Duration::from_millis(300);
 const SEEN_MSG_CAPACITY: usize = 4096;
 const FILE_RELAY_CAPACITY: usize = 1024;
+const VIDEO_RELAY_CAPACITY: usize = 256;
+const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+const OUTBOUND_QUEUE_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_VIDEO_FRAMES: usize = 2;
 const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const PEER_OUTBOUND_CHANNEL_CAP: usize = 256;
 const EVENT_CHANNEL_CAP: usize = 1024;
+const WS_PATH_V2: &str = "/v2/bifrost";
 
 #[derive(Debug, Clone)]
 pub struct MeshNodeConfig {
@@ -52,6 +69,7 @@ pub struct MeshNodeConfig {
     pub download_dir: PathBuf,
     pub heartbeat_interval: Duration,
     pub clipboard_mode: String,
+    pub max_clipboard_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +83,8 @@ pub struct PeerInfo {
     pub screen_on: bool,
     pub clipboard_mode: String,
     pub sync_paused: bool,
+    pub transport_kind: TransportKind,
+    pub rtt_ms: Option<u32>,
 }
 
 impl PeerInfo {
@@ -79,6 +99,8 @@ impl PeerInfo {
             screen_on: self.screen_on,
             clipboard_mode: self.clipboard_mode.clone(),
             sync_paused: self.sync_paused,
+            transport_kind: Some(self.transport_kind.as_str().to_string()),
+            rtt_ms: self.rtt_ms,
         }
     }
 }
@@ -120,11 +142,90 @@ pub enum MeshEvent {
     NotificationDismissed {
         notif_key: String,
     },
+    NotificationActionRequested {
+        from_device_id: String,
+        notif_key: String,
+        action_id: String,
+        reply_text: Option<String>,
+    },
+    ScreenControlReceived {
+        from_device_id: String,
+        session_id: String,
+        action: String,
+        max_width: u16,
+        fps: u8,
+        quality: u8,
+        active: bool,
+        error: Option<String>,
+    },
+    ScreenFrameReceived {
+        from_device_id: String,
+        frame: VideoStreamFrame,
+    },
+    InputEventReceived {
+        from_device_id: String,
+        session_id: String,
+        kind: String,
+        norm_x: f32,
+        norm_y: f32,
+        end_norm_x: f32,
+        end_norm_y: f32,
+        duration_ms: u32,
+        scroll_dx: f32,
+        scroll_dy: f32,
+        key_code: Option<i32>,
+        text: Option<String>,
+    },
+    CameraControlReceived {
+        from_device_id: String,
+        session_id: String,
+        action: String,
+        facing: String,
+        quality: u8,
+        active: bool,
+        error: Option<String>,
+    },
+    CameraFrameReceived {
+        from_device_id: String,
+        frame: VideoStreamFrame,
+    },
+    MediaStateUpdated {
+        from_device_id: String,
+        title: String,
+        artist: String,
+        album: String,
+        is_playing: bool,
+        volume_percent: Option<u8>,
+    },
+    MediaCommandReceived {
+        from_device_id: String,
+        command: String,
+        volume_percent: Option<u8>,
+    },
+    CallStateUpdated {
+        from_device_id: String,
+        call_id: String,
+        state: String,
+        caller_name: String,
+        caller_number: String,
+    },
+    RingRequested {
+        from_device_id: String,
+        enable: bool,
+        reason: String,
+    },
+    OpenUrlRequested {
+        from_device_id: String,
+        url: String,
+    },
 }
 
 enum OutboundFrame {
     Control(Vec<u8>),
     FileChunk(Vec<u8>),
+    ScreenFrame(Vec<u8>),
+    CameraFrame(Vec<u8>),
+    WsPing(Vec<u8>),
     WsPong(Vec<u8>),
     Close(u16, String),
 }
@@ -132,7 +233,10 @@ enum OutboundFrame {
 struct DirectPeer {
     conn_id: u64,
     is_outbound: bool,
+    transport_kind: TransportKind,
+    rtt_ms: Option<u32>,
     tx: mpsc::Sender<OutboundFrame>,
+    video_pending: Arc<AtomicUsize>,
 }
 
 struct SeenMsgRing {
@@ -175,6 +279,21 @@ struct FileRelayEntry {
     max_hops: u8,
 }
 
+#[derive(Clone)]
+struct VideoRelayEntry {
+    origin_conn_id: u64,
+    initiator_device_id: String,
+    target_id: Option<String>,
+    hop_count: u8,
+    max_hops: u8,
+}
+
+struct QueuedEnvelope {
+    target_id: Option<String>,
+    bytes: Vec<u8>,
+    queued_at: Instant,
+}
+
 struct RouterState {
     direct_peers: HashMap<String, DirectPeer>,
     known_peers: HashMap<String, PeerInfo>,
@@ -182,6 +301,9 @@ struct RouterState {
     seen_msg_ids: SeenMsgRing,
     file_relay_routes: HashMap<Uuid, FileRelayEntry>,
     file_relay_order: VecDeque<Uuid>,
+    video_relay_routes: HashMap<Uuid, VideoRelayEntry>,
+    video_relay_order: VecDeque<Uuid>,
+    outbound_queue: VecDeque<QueuedEnvelope>,
 }
 
 impl RouterState {
@@ -193,6 +315,9 @@ impl RouterState {
             seen_msg_ids: SeenMsgRing::new(SEEN_MSG_CAPACITY),
             file_relay_routes: HashMap::new(),
             file_relay_order: VecDeque::new(),
+            video_relay_routes: HashMap::new(),
+            video_relay_order: VecDeque::new(),
+            outbound_queue: VecDeque::with_capacity(OUTBOUND_QUEUE_CAPACITY),
         }
     }
 
@@ -212,6 +337,65 @@ impl RouterState {
         self.file_relay_routes.remove(transfer_id);
     }
 
+    fn record_video_relay(&mut self, session_id: Uuid, entry: VideoRelayEntry) {
+        if !self.video_relay_routes.contains_key(&session_id) {
+            if self.video_relay_order.len() >= VIDEO_RELAY_CAPACITY {
+                if let Some(old) = self.video_relay_order.pop_front() {
+                    self.video_relay_routes.remove(&old);
+                }
+            }
+            self.video_relay_order.push_back(session_id);
+        }
+        self.video_relay_routes.insert(session_id, entry);
+    }
+
+    fn remove_video_relay(&mut self, session_id: &Uuid) {
+        self.video_relay_routes.remove(session_id);
+    }
+
+    fn prune_outbound_queue(&mut self, now: Instant) {
+        while let Some(front) = self.outbound_queue.front() {
+            if now.saturating_duration_since(front.queued_at) >= OUTBOUND_QUEUE_TTL {
+                self.outbound_queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn enqueue_offline(&mut self, target_id: Option<String>, bytes: Vec<u8>) {
+        let now = Instant::now();
+        self.prune_outbound_queue(now);
+        while self.outbound_queue.len() >= OUTBOUND_QUEUE_CAPACITY {
+            self.outbound_queue.pop_front();
+        }
+        self.outbound_queue.push_back(QueuedEnvelope {
+            target_id,
+            bytes,
+            queued_at: now,
+        });
+    }
+
+    fn drain_outbound_for_peer(&mut self, peer_id: &str) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        self.prune_outbound_queue(now);
+        let mut drained = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.outbound_queue.len());
+        while let Some(item) = self.outbound_queue.pop_front() {
+            let matches = match item.target_id.as_deref() {
+                None => true,
+                Some(t) => t == peer_id,
+            };
+            if matches {
+                drained.push(item.bytes);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.outbound_queue = remaining;
+        drained
+    }
+
     fn resolve_targets_for_originated(
         &self,
         target_id: Option<&str>,
@@ -229,6 +413,31 @@ impl RouterState {
             return self.direct_peers.values().map(|p| p.tx.clone()).collect();
         }
         self.direct_peers.values().map(|p| p.tx.clone()).collect()
+    }
+
+    fn resolve_video_targets_for_originated(
+        &self,
+        target_id: Option<&str>,
+    ) -> Vec<(mpsc::Sender<OutboundFrame>, Arc<AtomicUsize>)> {
+        if let Some(target) = target_id {
+            if let Some(peer) = self.direct_peers.get(target) {
+                return vec![(peer.tx.clone(), Arc::clone(&peer.video_pending))];
+            }
+            if let Some(next_hop) = self.routes.get(target) {
+                if let Some(peer) = self.direct_peers.get(next_hop) {
+                    return vec![(peer.tx.clone(), Arc::clone(&peer.video_pending))];
+                }
+            }
+            return self
+                .direct_peers
+                .values()
+                .map(|p| (p.tx.clone(), Arc::clone(&p.video_pending)))
+                .collect();
+        }
+        self.direct_peers
+            .values()
+            .map(|p| (p.tx.clone(), Arc::clone(&p.video_pending)))
+            .collect()
     }
 
     fn resolve_relay_targets(
@@ -265,6 +474,88 @@ impl RouterState {
             .map(|(_, p)| p.tx.clone())
             .collect()
     }
+
+    fn resolve_video_relay_targets(
+        &self,
+        from_peer_id: &str,
+        origin_id: &str,
+        target_id: Option<&str>,
+    ) -> Vec<(mpsc::Sender<OutboundFrame>, Arc<AtomicUsize>)> {
+        if let Some(target) = target_id {
+            if let Some(peer) = self.direct_peers.get(target) {
+                if target != from_peer_id {
+                    return vec![(peer.tx.clone(), Arc::clone(&peer.video_pending))];
+                }
+                return Vec::new();
+            }
+            if let Some(next_hop) = self.routes.get(target) {
+                if next_hop != from_peer_id {
+                    if let Some(peer) = self.direct_peers.get(next_hop) {
+                        return vec![(peer.tx.clone(), Arc::clone(&peer.video_pending))];
+                    }
+                }
+            }
+            return self
+                .direct_peers
+                .iter()
+                .filter(|(pid, _)| pid.as_str() != from_peer_id && pid.as_str() != origin_id)
+                .map(|(_, p)| (p.tx.clone(), Arc::clone(&p.video_pending)))
+                .collect();
+        }
+
+        self.direct_peers
+            .iter()
+            .filter(|(pid, _)| pid.as_str() != from_peer_id && pid.as_str() != origin_id)
+            .map(|(_, p)| (p.tx.clone(), Arc::clone(&p.video_pending)))
+            .collect()
+    }
+}
+
+fn should_buffer_when_offline(payload: &PacketPayload) -> bool {
+    matches!(
+        payload,
+        PacketPayload::ClipboardUpdate { .. }
+            | PacketPayload::NotificationPost { .. }
+            | PacketPayload::NotificationDismiss { .. }
+            | PacketPayload::NotificationAction { .. }
+            | PacketPayload::ScreenControl { .. }
+            | PacketPayload::InputEvent { .. }
+            | PacketPayload::CameraControl { .. }
+            | PacketPayload::MediaState { .. }
+            | PacketPayload::MediaCommand { .. }
+            | PacketPayload::CallState { .. }
+            | PacketPayload::RingDevice { .. }
+            | PacketPayload::OpenUrl { .. }
+    )
+}
+
+fn send_video_frame_bounded(
+    tx: &mpsc::Sender<OutboundFrame>,
+    pending: &Arc<AtomicUsize>,
+    frame_kind: u8,
+    body: Vec<u8>,
+) {
+    if pending.load(Ordering::Acquire) >= MAX_PENDING_VIDEO_FRAMES {
+        return;
+    }
+    pending.fetch_add(1, Ordering::AcqRel);
+    let frame = if frame_kind == FRAME_KIND_SCREEN_FRAME {
+        OutboundFrame::ScreenFrame(body)
+    } else {
+        OutboundFrame::CameraFrame(body)
+    };
+    if tx.try_send(frame).is_err() {
+        pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn transport_priority(kind: TransportKind) -> u8 {
+    match kind {
+        TransportKind::Lan => 0,
+        TransportKind::Tailscale => 1,
+        TransportKind::Wan => 2,
+        TransportKind::Relay => 3,
+    }
 }
 
 struct LocalStatus {
@@ -295,7 +586,7 @@ impl MeshState {
         self.conn_id_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    async fn build_local_presence_payload(&self) -> PacketPayload {
+    async fn build_local_presence_payload(&self, transport_kind: Option<TransportKind>) -> PacketPayload {
         let status = self.local_status.lock().await;
         PacketPayload::PresenceUpdate {
             device_id: self.config.device_id.clone(),
@@ -307,6 +598,8 @@ impl MeshState {
             screen_on: status.screen_on,
             clipboard_mode: self.config.clipboard_mode.clone(),
             sync_paused: self.sync_paused.load(Ordering::Acquire),
+            transport_kind: transport_kind.map(|t| t.as_str().to_string()),
+            rtt_ms: None,
         }
     }
 
@@ -326,11 +619,16 @@ impl MeshState {
 
     async fn send_originated_envelope(&self, env: PacketEnvelope) -> Result<(), CoreError> {
         let target_id = env.target_id.clone();
+        let bufferable = should_buffer_when_offline(&env.payload);
         let bytes = serde_json::to_vec(&env)?;
         let targets = {
             let mut router = self.router.lock().await;
             router.seen_msg_ids.insert(env.msg_id);
-            router.resolve_targets_for_originated(target_id.as_deref())
+            let resolved = router.resolve_targets_for_originated(target_id.as_deref());
+            if resolved.is_empty() && bufferable {
+                router.enqueue_offline(target_id, bytes.clone());
+            }
+            resolved
         };
         for tx in targets {
             let _ = tx.send(OutboundFrame::Control(bytes.clone())).await;
@@ -370,14 +668,21 @@ impl MeshState {
         peer_id: String,
         conn_id: u64,
         is_outbound: bool,
+        transport_kind: TransportKind,
         tx: mpsc::Sender<OutboundFrame>,
+        video_pending: Arc<AtomicUsize>,
     ) -> Result<(), u16> {
-        let (old_tx, existing_presence, replayed_peers) = {
+        let (old_tx, existing_presence, replayed_peers, queued_envelopes) = {
             let mut router = self.router.lock().await;
             let mut replaced_tx = None;
 
             if let Some(existing) = router.direct_peers.get(&peer_id) {
-                if existing.is_outbound != is_outbound {
+                let existing_prio = transport_priority(existing.transport_kind);
+                let new_prio = transport_priority(transport_kind);
+                if new_prio > existing_prio {
+                    // Existing link has strictly better transport (e.g. LAN over Tailscale).
+                    return Err(CLOSE_CODE_DUPLICATE_PEER);
+                } else if new_prio == existing_prio && existing.is_outbound != is_outbound {
                     let prefer_outbound = self.prefers_outbound(&peer_id);
                     let new_is_preferred = is_outbound == prefer_outbound;
                     if !new_is_preferred {
@@ -392,7 +697,10 @@ impl MeshState {
                 DirectPeer {
                     conn_id,
                     is_outbound,
+                    transport_kind,
+                    rtt_ms: None,
                     tx: tx.clone(),
+                    video_pending,
                 },
             );
             router.routes.insert(peer_id.clone(), peer_id.clone());
@@ -404,8 +712,9 @@ impl MeshState {
                 .filter(|p| p.device_id != peer_id && p.device_id != self.config.device_id)
                 .cloned()
                 .collect();
+            let queued = router.drain_outbound_for_peer(&peer_id);
 
-            (replaced_tx, existing_presence, replayed_peers)
+            (replaced_tx, existing_presence, replayed_peers, queued)
         };
 
         if let Some(old) = old_tx {
@@ -423,7 +732,7 @@ impl MeshState {
         }
 
         // Send our own PresenceUpdate immediately to the newly connected peer.
-        let local_presence = self.build_local_presence_payload().await;
+        let local_presence = self.build_local_presence_payload(Some(transport_kind)).await;
         let lamport = self.lamport_atomic.load(Ordering::Acquire);
         let own_env =
             PacketEnvelope::new_broadcast(&self.config.device_id, lamport, local_presence);
@@ -450,6 +759,36 @@ impl MeshState {
             if let Ok(bytes) = serde_json::to_vec(&replay_env) {
                 let _ = tx.send(OutboundFrame::Control(bytes)).await;
             }
+        }
+
+        // Flush any buffered offline envelopes.
+        for bytes in queued_envelopes {
+            let _ = tx.send(OutboundFrame::Control(bytes)).await;
+        }
+
+        // Immediately send StateSyncRequest to reconcile missed clipboard state after reconnect.
+        let (last_known_lamport_ts, last_clipboard_sha256) = {
+            let tracker = self.clipboard.lock().await;
+            (
+                tracker.current_lamport(),
+                tracker.current_state().map(|s| s.sha256.clone()),
+            )
+        };
+        let sync_env = PacketEnvelope::new_unicast(
+            &self.config.device_id,
+            &peer_id,
+            last_known_lamport_ts,
+            PacketPayload::StateSyncRequest {
+                last_known_lamport_ts,
+                last_clipboard_sha256,
+            },
+        );
+        if let Ok(bytes) = serde_json::to_vec(&sync_env) {
+            {
+                let mut router = self.router.lock().await;
+                router.seen_msg_ids.insert(sync_env.msg_id);
+            }
+            let _ = tx.send(OutboundFrame::Control(bytes)).await;
         }
 
         self.peer_change_notify.notify_waiters();
@@ -481,15 +820,19 @@ impl MeshState {
                 .collect();
             for dest in routed_through {
                 router.routes.remove(&dest);
-                if !router.direct_peers.contains_key(&dest) && router.known_peers.remove(&dest).is_some()
+                if !router.direct_peers.contains_key(&dest)
+                    && router.known_peers.remove(&dest).is_some()
                 {
                     orphaned.push(dest);
                 }
             }
 
-            // Remove any file relay entries originated on this dropped connection.
+            // Remove any file/video relay entries originated on this dropped connection.
             router
                 .file_relay_routes
+                .retain(|_, entry| entry.origin_conn_id != conn_id);
+            router
+                .video_relay_routes
                 .retain(|_, entry| entry.origin_conn_id != conn_id);
 
             (true, orphaned)
@@ -566,7 +909,19 @@ impl MeshState {
                 }
                 return Ok(());
             }
-            PacketPayload::Pong { .. } => {
+            PacketPayload::Pong {
+                ping_sent_at_ms, ..
+            } => {
+                let rtt = current_unix_ms()
+                    .saturating_sub(*ping_sent_at_ms)
+                    .min(u32::MAX as u64) as u32;
+                let mut router = self.router.lock().await;
+                if let Some(peer) = router.direct_peers.get_mut(from_peer_id) {
+                    peer.rtt_ms = Some(rtt);
+                }
+                if let Some(info) = router.known_peers.get_mut(from_peer_id) {
+                    info.rtt_ms = Some(rtt);
+                }
                 return Ok(());
             }
             _ => {}
@@ -608,6 +963,51 @@ impl MeshState {
                         },
                     );
                 }
+            }
+
+            // Record video relay metadata on ScreenControl / CameraControl.
+            match &env.payload {
+                PacketPayload::ScreenControl {
+                    session_id, action, ..
+                } => {
+                    if let Ok(sid) = Uuid::parse_str(session_id) {
+                        if action == "stop" {
+                            router.remove_video_relay(&sid);
+                        } else {
+                            router.record_video_relay(
+                                sid,
+                                VideoRelayEntry {
+                                    origin_conn_id: from_conn_id,
+                                    initiator_device_id: env.origin_id.clone(),
+                                    target_id: env.target_id.clone(),
+                                    hop_count: env.hop_count,
+                                    max_hops: env.max_hops,
+                                },
+                            );
+                        }
+                    }
+                }
+                PacketPayload::CameraControl {
+                    session_id, action, ..
+                } => {
+                    if let Ok(sid) = Uuid::parse_str(session_id) {
+                        if action == "stop_preview" {
+                            router.remove_video_relay(&sid);
+                        } else {
+                            router.record_video_relay(
+                                sid,
+                                VideoRelayEntry {
+                                    origin_conn_id: from_conn_id,
+                                    initiator_device_id: env.origin_id.clone(),
+                                    target_id: env.target_id.clone(),
+                                    hop_count: env.hop_count,
+                                    max_hops: env.max_hops,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
 
             if should_forward {
@@ -656,28 +1056,45 @@ impl MeshState {
                 screen_on,
                 clipboard_mode,
                 sync_paused,
+                transport_kind,
+                rtt_ms,
             } => {
                 if device_id == &self.config.device_id {
                     return Ok(());
                 }
-                let info = PeerInfo {
-                    device_id: device_id.clone(),
-                    device_name: device_name.clone(),
-                    platform: *platform,
-                    app_version: app_version.clone(),
-                    battery_percent: *battery_percent,
-                    is_charging: *is_charging,
-                    screen_on: *screen_on,
-                    clipboard_mode: clipboard_mode.clone(),
-                    sync_paused: *sync_paused,
-                };
-                {
+                let info = {
                     let mut router = self.router.lock().await;
+                    let (resolved_transport, resolved_rtt) =
+                        if let Some(direct) = router.direct_peers.get(device_id) {
+                            (direct.transport_kind, direct.rtt_ms.or(*rtt_ms))
+                        } else if env.hop_count > 0 {
+                            (TransportKind::Relay, *rtt_ms)
+                        } else {
+                            let parsed = transport_kind
+                                .as_deref()
+                                .and_then(TransportKind::from_str_opt)
+                                .unwrap_or(TransportKind::Lan);
+                            (parsed, *rtt_ms)
+                        };
+                    let info = PeerInfo {
+                        device_id: device_id.clone(),
+                        device_name: device_name.clone(),
+                        platform: *platform,
+                        app_version: app_version.clone(),
+                        battery_percent: *battery_percent,
+                        is_charging: *is_charging,
+                        screen_on: *screen_on,
+                        clipboard_mode: clipboard_mode.clone(),
+                        sync_paused: *sync_paused,
+                        transport_kind: resolved_transport,
+                        rtt_ms: resolved_rtt,
+                    };
                     router.known_peers.insert(device_id.clone(), info.clone());
                     router
                         .routes
                         .insert(device_id.clone(), from_peer_id.to_string());
-                }
+                    info
+                };
                 let _ = self.event_tx.send(MeshEvent::PeerPresenceUpdated(info));
             }
             PacketPayload::PeerDisconnected { device_id, reason } => {
@@ -810,6 +1227,186 @@ impl MeshState {
                     notif_key: notif_key.clone(),
                 });
             }
+            PacketPayload::NotificationAction {
+                notif_key,
+                action_id,
+                reply_text,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::NotificationActionRequested {
+                    from_device_id: env.origin_id.clone(),
+                    notif_key: notif_key.clone(),
+                    action_id: action_id.clone(),
+                    reply_text: reply_text.clone(),
+                });
+            }
+            PacketPayload::ScreenControl {
+                session_id,
+                action,
+                max_width,
+                fps,
+                quality,
+                active,
+                error,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::ScreenControlReceived {
+                    from_device_id: env.origin_id.clone(),
+                    session_id: session_id.clone(),
+                    action: action.clone(),
+                    max_width: *max_width,
+                    fps: *fps,
+                    quality: *quality,
+                    active: *active,
+                    error: error.clone(),
+                });
+            }
+            PacketPayload::InputEvent {
+                session_id,
+                kind,
+                norm_x,
+                norm_y,
+                end_norm_x,
+                end_norm_y,
+                duration_ms,
+                scroll_dx,
+                scroll_dy,
+                key_code,
+                text,
+            } => {
+                let _ = self.event_tx.send(MeshEvent::InputEventReceived {
+                    from_device_id: env.origin_id.clone(),
+                    session_id: session_id.clone(),
+                    kind: kind.clone(),
+                    norm_x: *norm_x,
+                    norm_y: *norm_y,
+                    end_norm_x: *end_norm_x,
+                    end_norm_y: *end_norm_y,
+                    duration_ms: *duration_ms,
+                    scroll_dx: *scroll_dx,
+                    scroll_dy: *scroll_dy,
+                    key_code: *key_code,
+                    text: text.clone(),
+                });
+            }
+            PacketPayload::CameraControl {
+                session_id,
+                action,
+                facing,
+                quality,
+                active,
+                error,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::CameraControlReceived {
+                    from_device_id: env.origin_id.clone(),
+                    session_id: session_id.clone(),
+                    action: action.clone(),
+                    facing: facing.clone(),
+                    quality: *quality,
+                    active: *active,
+                    error: error.clone(),
+                });
+            }
+            PacketPayload::MediaState {
+                title,
+                artist,
+                album,
+                is_playing,
+                volume_percent,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::MediaStateUpdated {
+                    from_device_id: env.origin_id.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    album: album.clone(),
+                    is_playing: *is_playing,
+                    volume_percent: *volume_percent,
+                });
+            }
+            PacketPayload::MediaCommand {
+                command,
+                volume_percent,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::MediaCommandReceived {
+                    from_device_id: env.origin_id.clone(),
+                    command: command.clone(),
+                    volume_percent: *volume_percent,
+                });
+            }
+            PacketPayload::CallState {
+                call_id,
+                state,
+                caller_name,
+                caller_number,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::CallStateUpdated {
+                    from_device_id: env.origin_id.clone(),
+                    call_id: call_id.clone(),
+                    state: state.clone(),
+                    caller_name: caller_name.clone(),
+                    caller_number: caller_number.clone(),
+                });
+            }
+            PacketPayload::RingDevice { enable, reason } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::RingRequested {
+                    from_device_id: env.origin_id.clone(),
+                    enable: *enable,
+                    reason: reason.clone(),
+                });
+            }
+            PacketPayload::OpenUrl { url } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::OpenUrlRequested {
+                    from_device_id: env.origin_id.clone(),
+                    url: url.clone(),
+                });
+            }
+            PacketPayload::StateSyncRequest {
+                last_known_lamport_ts,
+                last_clipboard_sha256,
+            } => {
+                if self.sync_paused.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let replay_env = {
+                    let tracker = self.clipboard.lock().await;
+                    match (tracker.current_state(), tracker.current_payload()) {
+                        (Some(st), Some(clip))
+                            if st.origin_id != env.origin_id
+                                && (st.lamport_ts > *last_known_lamport_ts
+                                    || last_clipboard_sha256.as_deref()
+                                        != Some(st.sha256.as_str())) =>
+                        {
+                            Some(PacketEnvelope::new_unicast(
+                                &st.origin_id,
+                                &env.origin_id,
+                                st.lamport_ts,
+                                PacketPayload::ClipboardUpdate {
+                                    mime_type: clip.mime.as_str().to_string(),
+                                    sha256: clip.sha256_hex.clone(),
+                                    byte_len: clip.bytes.len(),
+                                    data_b64: BASE64_STD.encode(&clip.bytes),
+                                },
+                            ))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(clip_env) = replay_env {
+                    if let Ok(bytes) = serde_json::to_vec(&clip_env) {
+                        {
+                            let mut router = self.router.lock().await;
+                            router.seen_msg_ids.insert(clip_env.msg_id);
+                        }
+                        let _ = from_tx.send(OutboundFrame::Control(bytes)).await;
+                    }
+                }
+            }
             PacketPayload::Ping { .. } | PacketPayload::Pong { .. } => {}
         }
 
@@ -922,6 +1519,131 @@ impl MeshState {
 
         Ok(())
     }
+
+    async fn handle_video_frame(
+        self: &Arc<Self>,
+        from_peer_id: &str,
+        from_conn_id: u64,
+        frame_kind: u8,
+        body: Vec<u8>,
+    ) -> Result<(), CoreError> {
+        if body.len() < VIDEO_FRAME_HEADER_LEN {
+            return Err(CoreError::ProtocolViolation(format!(
+                "video frame too short: {} bytes",
+                body.len()
+            )));
+        }
+        let session_id = Uuid::from_slice(&body[0..16])
+            .map_err(|e| CoreError::ProtocolViolation(format!("invalid session_id UUID: {e}")))?;
+
+        let (entry_opt, relay_targets, is_for_us, origin_device_id) = {
+            let router = self.router.lock().await;
+            let entry = router.video_relay_routes.get(&session_id).cloned();
+            match &entry {
+                Some(e) => {
+                    let from_initiator =
+                        e.origin_conn_id == from_conn_id || e.initiator_device_id == from_peer_id;
+                    let relay_dest = if from_initiator {
+                        e.target_id.as_deref()
+                    } else {
+                        Some(e.initiator_device_id.as_str())
+                    };
+                    let for_us = match relay_dest {
+                        None => true,
+                        Some(t) => t == self.config.device_id,
+                    };
+                    let targets = if !for_us && e.hop_count < e.max_hops {
+                        router.resolve_video_relay_targets(
+                            from_peer_id,
+                            from_peer_id,
+                            relay_dest,
+                        )
+                    } else if relay_dest.is_none() && e.hop_count < e.max_hops {
+                        router.resolve_video_relay_targets(
+                            from_peer_id,
+                            &e.initiator_device_id,
+                            None,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let origin = if from_initiator {
+                        e.initiator_device_id.clone()
+                    } else {
+                        from_peer_id.to_string()
+                    };
+                    (entry, targets, for_us, origin)
+                }
+                None => (None, Vec::new(), true, from_peer_id.to_string()),
+            }
+        };
+
+        // O(1)-RAM low-latency video relay dropping stale frames if >2 are queued.
+        for (tx, pending) in relay_targets {
+            send_video_frame_bounded(&tx, &pending, frame_kind, body.clone());
+        }
+
+        let _ = entry_opt;
+        if !is_for_us {
+            return Ok(());
+        }
+
+        let frame = VideoStreamFrame::decode_body(&body)?;
+        if frame_kind == FRAME_KIND_SCREEN_FRAME {
+            let _ = self.event_tx.send(MeshEvent::ScreenFrameReceived {
+                from_device_id: origin_device_id,
+                frame,
+            });
+        } else {
+            let _ = self.event_tx.send(MeshEvent::CameraFrameReceived {
+                from_device_id: origin_device_id,
+                frame,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+}
+
+fn parse_ws_tcp_target(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("ws://") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = match authority.rfind('@') {
+        Some(idx) => &authority[idx + 1..],
+        None => authority,
+    };
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let host = after_open[..close_idx].to_string();
+        let tail = &after_open[close_idx + 1..];
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            80
+        };
+        Some((host, port))
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_string(), port))
+    } else if !host_port.is_empty() {
+        Some((host_port.to_string(), 80))
+    } else {
+        None
+    }
 }
 
 fn ws_config() -> WebSocketConfig {
@@ -973,6 +1695,10 @@ where
     ))
 }
 
+fn is_supported_protocol_version(version: u32) -> bool {
+    version == 1 || version == 2
+}
+
 async fn run_client_handshake<S>(
     ws: &mut WebSocketStream<S>,
     local_device_id: &str,
@@ -1020,7 +1746,7 @@ where
         }
     };
 
-    if version != PROTOCOL_VERSION {
+    if !is_supported_protocol_version(version) {
         return Err(CoreError::AuthFailed(format!(
             "unsupported server protocol version: {version}"
         )));
@@ -1090,7 +1816,7 @@ where
         }
     };
 
-    if version != PROTOCOL_VERSION {
+    if !is_supported_protocol_version(version) {
         return Err(CoreError::AuthFailed(format!(
             "unsupported client protocol version: {version}"
         )));
@@ -1164,6 +1890,7 @@ async fn run_peer_session<S>(
     state: Arc<MeshState>,
     mut ws: WebSocketStream<S>,
     is_outbound: bool,
+    transport_kind: TransportKind,
 ) -> SessionOutcome
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1201,9 +1928,17 @@ where
 
     let conn_id = state.next_conn_id();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(PEER_OUTBOUND_CHANNEL_CAP);
+    let video_pending = Arc::new(AtomicUsize::new(0));
 
     if let Err(close_code) = state
-        .register_peer_connection(peer_id.clone(), conn_id, is_outbound, out_tx.clone())
+        .register_peer_connection(
+            peer_id.clone(),
+            conn_id,
+            is_outbound,
+            transport_kind,
+            out_tx.clone(),
+            Arc::clone(&video_pending),
+        )
         .await
     {
         debug!(local = %state.config.device_id, peer = %peer_id, "closing duplicate peer link");
@@ -1219,11 +1954,13 @@ where
         local = %state.config.device_id,
         peer = %peer_id,
         outbound = is_outbound,
-        "authenticated Bifrost peer session"
+        transport = transport_kind.as_str(),
+        "authenticated Bifrost v2 peer session"
     );
 
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (mut sealer, mut opener): (FrameSealer, FrameOpener) = cipher.into_split();
+    let video_pending_writer = Arc::clone(&video_pending);
 
     let writer_handle = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
@@ -1262,6 +1999,37 @@ where
                         }
                     }
                 }
+                OutboundFrame::ScreenFrame(body) => {
+                    video_pending_writer.fetch_sub(1, Ordering::AcqRel);
+                    match sealer.seal_frame(FRAME_KIND_SCREEN_FRAME, &body) {
+                        Ok(wire) => {
+                            if ws_sink.send(Message::Binary(wire)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            break;
+                        }
+                    }
+                }
+                OutboundFrame::CameraFrame(body) => {
+                    video_pending_writer.fetch_sub(1, Ordering::AcqRel);
+                    match sealer.seal_frame(FRAME_KIND_CAMERA_FRAME, &body) {
+                        Ok(wire) => {
+                            if ws_sink.send(Message::Binary(wire)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            break;
+                        }
+                    }
+                }
+                OutboundFrame::WsPing(payload) => {
+                    if ws_sink.send(Message::Ping(payload)).await.is_err() {
+                        break;
+                    }
+                }
                 OutboundFrame::WsPong(payload) => {
                     if ws_sink.send(Message::Pong(payload)).await.is_err() {
                         break;
@@ -1270,6 +2038,8 @@ where
                 OutboundFrame::Close(code, reason) => {
                     let close_code = if code == 1000 {
                         CloseCode::Normal
+                    } else if code == 1001 {
+                        CloseCode::Away
                     } else {
                         CloseCode::Library(code)
                     };
@@ -1286,6 +2056,16 @@ where
         }
     });
 
+    let hb_interval = if state.config.heartbeat_interval.is_zero() {
+        DEFAULT_HEARTBEAT_INTERVAL
+    } else {
+        state.config.heartbeat_interval
+    };
+    let mut hb_ticker = tokio::time::interval(hb_interval);
+    hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    hb_ticker.tick().await; // Skip immediate first tick.
+
+    let mut pending_ping_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let mut disconnect_reason = "connection_closed".to_string();
     let mut closed_as_duplicate = false;
@@ -1298,6 +2078,36 @@ where
                     let _ = out_tx.send(OutboundFrame::Close(1000, "shutdown".into())).await;
                     break;
                 }
+            }
+            _ = hb_ticker.tick() => {
+                let seq = state.ping_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let sent_at_ms = current_unix_ms();
+                let lamport = state.lamport_atomic.load(Ordering::Acquire);
+                let _ = out_tx.send(OutboundFrame::WsPing(seq.to_be_bytes().to_vec())).await;
+                let ping = PacketEnvelope::new_unicast(
+                    &state.config.device_id,
+                    &peer_id,
+                    lamport,
+                    PacketPayload::Ping { seq, sent_at_ms },
+                );
+                if let Ok(bytes) = serde_json::to_vec(&ping) {
+                    let _ = out_tx.send(OutboundFrame::Control(bytes)).await;
+                }
+                if pending_ping_deadline.is_none() {
+                    pending_ping_deadline = Some(tokio::time::Instant::now() + PONG_TIMEOUT);
+                }
+            }
+            _ = async {
+                if let Some(deadline) = pending_ping_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                warn!(peer = %peer_id, "peer pong/activity timeout (5s); closing dead connection");
+                disconnect_reason = "heartbeat_timeout".into();
+                let _ = out_tx.send(OutboundFrame::Close(1001, "heartbeat timeout".into())).await;
+                break;
             }
             next_msg = ws_stream.next() => {
                 match next_msg {
@@ -1314,6 +2124,7 @@ where
                         }
                         match opener.open_frame(&wire) {
                             Ok((FRAME_KIND_CONTROL, body)) => {
+                                pending_ping_deadline = None;
                                 if let Err(err) = state
                                     .handle_control_frame(&peer_id, conn_id, &out_tx, &body)
                                     .await
@@ -1330,11 +2141,29 @@ where
                                 }
                             }
                             Ok((FRAME_KIND_FILE_CHUNK, body)) => {
+                                pending_ping_deadline = None;
                                 if let Err(err) = state
                                     .handle_file_chunk_frame(&peer_id, conn_id, body)
                                     .await
                                 {
                                     warn!(peer = %peer_id, error = %err, "file chunk protocol violation");
+                                    disconnect_reason = "protocol_violation".into();
+                                    let _ = out_tx
+                                        .send(OutboundFrame::Close(
+                                            CLOSE_CODE_PROTOCOL_VIOLATION,
+                                            err.to_string(),
+                                        ))
+                                        .await;
+                                    break;
+                                }
+                            }
+                            Ok((kind @ (FRAME_KIND_SCREEN_FRAME | FRAME_KIND_CAMERA_FRAME), body)) => {
+                                pending_ping_deadline = None;
+                                if let Err(err) = state
+                                    .handle_video_frame(&peer_id, conn_id, kind, body)
+                                    .await
+                                {
+                                    warn!(peer = %peer_id, error = %err, "video frame protocol violation");
                                     disconnect_reason = "protocol_violation".into();
                                     let _ = out_tx
                                         .send(OutboundFrame::Close(
@@ -1380,9 +2209,12 @@ where
                         break;
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        pending_ping_deadline = None;
                         let _ = out_tx.send(OutboundFrame::WsPong(payload)).await;
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        pending_ping_deadline = None;
+                    }
                     Some(Ok(Message::Close(frame_opt))) => {
                         if let Some(frame) = frame_opt {
                             if frame.code == CloseCode::Library(CLOSE_CODE_DUPLICATE_PEER) {
@@ -1436,13 +2268,14 @@ fn spawn_listener_task(state: Arc<MeshState>, listener: TcpListener) {
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _peer_addr)) => {
-                            let _ = stream.set_nodelay(true);
+                        Ok((stream, peer_addr)) => {
+                            configure_tcp_stream(&stream);
+                            let transport_kind = classify_ip_transport(peer_addr.ip());
                             let st = Arc::clone(&state);
                             tokio::spawn(async move {
                                 let callback = |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
                                     let path = req.uri().path();
-                                    if path == WS_PATH || path == "/" {
+                                    if path == WS_PATH || path == WS_PATH_V2 || path == "/" {
                                         Ok(response)
                                     } else {
                                         let mut err = ErrorResponse::new(Some("Not Found".into()));
@@ -1452,7 +2285,7 @@ fn spawn_listener_task(state: Arc<MeshState>, listener: TcpListener) {
                                 };
                                 match accept_hdr_async_with_config(stream, callback, Some(ws_config())).await {
                                     Ok(ws) => {
-                                        let _ = run_peer_session(st, ws, false).await;
+                                        let _ = run_peer_session(st, ws, false, transport_kind).await;
                                     }
                                     Err(err) => {
                                         debug!(error = %err, "inbound websocket upgrade rejected");
@@ -1471,10 +2304,22 @@ fn spawn_listener_task(state: Arc<MeshState>, listener: TcpListener) {
     });
 }
 
-fn spawn_dialer_task(state: Arc<MeshState>, url: String) {
+fn spawn_dialer_task(state: Arc<MeshState>, url: String, initial_delay: Duration) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let transport_kind = classify_endpoint_transport(&url);
     tokio::spawn(async move {
-        let mut backoff_secs: u64 = 1;
+        if !initial_delay.is_zero() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+        }
+
+        let mut backoff_ms: u64 = 250;
         let mut known_peer_id: Option<String> = None;
 
         loop {
@@ -1483,11 +2328,14 @@ fn spawn_dialer_task(state: Arc<MeshState>, url: String) {
             }
 
             // If we already know the peer behind this URL and have an active connection
-            // (e.g., an inbound preferred connection), pause dialing until peer state changes.
+            // of equal or better transport priority, pause dialing until peer state changes.
             if let Some(ref pid) = known_peer_id {
                 let already_connected = {
                     let router = state.router.lock().await;
-                    router.direct_peers.contains_key(pid)
+                    router.direct_peers.get(pid).is_some_and(|existing| {
+                        transport_priority(existing.transport_kind)
+                            <= transport_priority(transport_kind)
+                    })
                 };
                 if already_connected {
                     tokio::select! {
@@ -1502,32 +2350,68 @@ fn spawn_dialer_task(state: Arc<MeshState>, url: String) {
                 }
             }
 
-            let connect_fut = connect_async_with_config(&url, Some(ws_config()), true);
-            let connect_res = tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                res = connect_fut => res,
-            };
-
-            match connect_res {
-                Ok((ws, _resp)) => {
-                    let outcome = run_peer_session(Arc::clone(&state), ws, true).await;
-                    if let Some(pid) = outcome.peer_id {
-                        known_peer_id = Some(pid);
-                    }
-                    if outcome.authenticated {
-                        backoff_secs = 1;
-                    }
-                    if outcome.closed_as_duplicate {
+            let session_outcome = if let Some((host, port)) = parse_ws_tcp_target(&url) {
+                let dial_fut = async {
+                    let tcp = tokio::time::timeout(
+                        TCP_CONNECT_TIMEOUT,
+                        TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await
+                    .map_err(|_| "TCP connect timeout".to_string())?
+                    .map_err(|e| e.to_string())?;
+                    configure_tcp_stream(&tcp);
+                    let (ws, _resp) = client_async_with_config(url.as_str(), tcp, Some(ws_config()))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(ws)
+                };
+                let res = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         continue;
                     }
+                    r = dial_fut => r,
+                };
+                match res {
+                    Ok(ws) => Some(run_peer_session(Arc::clone(&state), ws, true, transport_kind).await),
+                    Err(err) => {
+                        debug!(url = %url, error = %err, "outbound peer connect failed");
+                        None
+                    }
                 }
-                Err(err) => {
-                    debug!(url = %url, error = %err, "outbound peer connect failed");
+            } else {
+                let connect_fut = connect_async_with_config(&url, Some(ws_config()), true);
+                let connect_res = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = connect_fut => res,
+                };
+                match connect_res {
+                    Ok((ws, _resp)) => {
+                        Some(run_peer_session(Arc::clone(&state), ws, true, transport_kind).await)
+                    }
+                    Err(err) => {
+                        debug!(url = %url, error = %err, "outbound peer connect failed");
+                        None
+                    }
+                }
+            };
+
+            if let Some(outcome) = session_outcome {
+                if let Some(pid) = outcome.peer_id {
+                    known_peer_id = Some(pid);
+                }
+                if outcome.authenticated {
+                    backoff_ms = 250;
+                }
+                if outcome.closed_as_duplicate {
+                    continue;
                 }
             }
 
@@ -1535,12 +2419,15 @@ fn spawn_dialer_task(state: Arc<MeshState>, url: String) {
                 break;
             }
 
-            let jitter_ms: u64 = {
+            // Fast jittered reconnect backoff: 250ms -> 500ms -> 1s -> 2s -> 5s cap (±20% jitter).
+            let min_ms = (backoff_ms * 80) / 100;
+            let max_ms = (backoff_ms * 120) / 100;
+            let jittered_ms: u64 = {
                 let mut rng = rand::thread_rng();
-                rng.gen_range(0..=(backoff_secs * 250).max(100))
+                rng.gen_range(min_ms..=max_ms.max(min_ms))
             };
-            let sleep_dur = Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms);
-            backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+            let sleep_dur = Duration::from_millis(jittered_ms);
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -1549,54 +2436,6 @@ fn spawn_dialer_task(state: Arc<MeshState>, url: String) {
                     }
                 }
                 _ = tokio::time::sleep(sleep_dur) => {}
-            }
-        }
-    });
-}
-
-fn spawn_heartbeat_task(state: Arc<MeshState>) {
-    let interval = if state.config.heartbeat_interval.is_zero() {
-        Duration::from_secs(60)
-    } else {
-        state.config.heartbeat_interval
-    };
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // Skip immediate first tick.
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = ticker.tick() => {
-                    let seq = state.ping_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let sent_at_ms = current_unix_ms();
-                    let lamport = state.lamport_atomic.load(Ordering::Acquire);
-                    let peers: Vec<(String, mpsc::Sender<OutboundFrame>)> = {
-                        let router = state.router.lock().await;
-                        router
-                            .direct_peers
-                            .iter()
-                            .map(|(pid, p)| (pid.clone(), p.tx.clone()))
-                            .collect()
-                    };
-                    for (peer_id, tx) in peers {
-                        let ping = PacketEnvelope::new_unicast(
-                            &state.config.device_id,
-                            &peer_id,
-                            lamport,
-                            PacketPayload::Ping { seq, sent_at_ms },
-                        );
-                        if let Ok(bytes) = serde_json::to_vec(&ping) {
-                            let _ = tx.send(OutboundFrame::Control(bytes)).await;
-                        }
-                    }
-                }
             }
         }
     });
@@ -1632,9 +2471,19 @@ impl MeshNode {
         let (event_tx, event_rx) = broadcast::channel(EVENT_CHANNEL_CAP);
         let (shutdown_tx, _) = watch::channel(false);
 
-        let peer_urls = config.peer_urls.clone();
+        let mut peer_urls = config.peer_urls.clone();
+        peer_urls.sort_by_key(|u| transport_priority(classify_endpoint_transport(u)));
+        let has_lan_url = peer_urls
+            .iter()
+            .any(|u| classify_endpoint_transport(u) == TransportKind::Lan);
+
         let download_dir = config.download_dir.clone();
         let device_id = config.device_id.clone();
+        let max_clipboard_bytes = if config.max_clipboard_bytes == 0 {
+            DEFAULT_MAX_CLIPBOARD_BYTES
+        } else {
+            config.max_clipboard_bytes.min(MAX_CLIPBOARD_BYTES)
+        };
 
         let state = Arc::new(MeshState {
             config,
@@ -1652,7 +2501,10 @@ impl MeshNode {
                 is_charging: None,
                 screen_on: true,
             }),
-            clipboard: Mutex::new(ClipboardTracker::new(device_id)),
+            clipboard: Mutex::new(ClipboardTracker::with_max_bytes(
+                device_id,
+                max_clipboard_bytes,
+            )),
             transfers: Mutex::new(IncomingTransferManager::new(
                 download_dir,
                 DEFAULT_MAX_FILE_BYTES,
@@ -1664,9 +2516,14 @@ impl MeshNode {
             spawn_listener_task(Arc::clone(&state), l);
         }
         for url in peer_urls {
-            spawn_dialer_task(Arc::clone(&state), url);
+            let kind = classify_endpoint_transport(&url);
+            let stagger = if has_lan_url && kind == TransportKind::Tailscale {
+                TAILSCALE_STAGGER_DELAY
+            } else {
+                Duration::ZERO
+            };
+            spawn_dialer_task(Arc::clone(&state), url, stagger);
         }
-        spawn_heartbeat_task(Arc::clone(&state));
 
         Ok((MeshNodeHandle { state }, event_rx))
     }
@@ -1699,7 +2556,7 @@ impl MeshNodeHandle {
 
     pub async fn set_sync_paused(&self, paused: bool) -> Result<(), CoreError> {
         self.state.sync_paused.store(paused, Ordering::Release);
-        let payload = self.state.build_local_presence_payload().await;
+        let payload = self.state.build_local_presence_payload(None).await;
         let ts = self.state.tick_lamport().await;
         let env = PacketEnvelope::new_broadcast(&self.state.config.device_id, ts, payload);
         self.state.send_originated_envelope(env).await
@@ -1707,6 +2564,11 @@ impl MeshNodeHandle {
 
     pub async fn is_sync_paused(&self) -> bool {
         self.state.sync_paused.load(Ordering::Acquire)
+    }
+
+    pub async fn set_max_clipboard_bytes(&self, max_bytes: usize) {
+        let mut tracker = self.state.clipboard.lock().await;
+        tracker.set_max_bytes(max_bytes);
     }
 
     pub async fn update_local_battery(
@@ -1721,7 +2583,7 @@ impl MeshNodeHandle {
             status.is_charging = is_charging;
             status.screen_on = screen_on;
         }
-        let payload = self.state.build_local_presence_payload().await;
+        let payload = self.state.build_local_presence_payload(None).await;
         let ts = self.state.tick_lamport().await;
         let env = PacketEnvelope::new_broadcast(&self.state.config.device_id, ts, payload);
         self.state.send_originated_envelope(env).await
@@ -1768,6 +2630,65 @@ impl MeshNodeHandle {
     pub async fn register_clipboard_alias_hash(&self, alias_sha256_hex: String) {
         let mut tracker = self.state.clipboard.lock().await;
         tracker.register_os_pixel_alias(alias_sha256_hex);
+    }
+
+    pub async fn send_payload(
+        &self,
+        target_device_id: Option<String>,
+        payload: PacketPayload,
+    ) -> Result<(), CoreError> {
+        let ts = self.state.tick_lamport().await;
+        let env = match target_device_id {
+            Some(target) => {
+                PacketEnvelope::new_unicast(&self.state.config.device_id, target, ts, payload)
+            }
+            None => PacketEnvelope::new_broadcast(&self.state.config.device_id, ts, payload),
+        };
+        self.state.send_originated_envelope(env).await
+    }
+
+    pub async fn send_screen_frame(
+        &self,
+        target_device_id: Option<String>,
+        frame: VideoStreamFrame,
+    ) -> Result<(), CoreError> {
+        let body = frame.encode_body();
+        if body.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::PayloadTooLarge {
+                size: body.len(),
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        let targets = {
+            let router = self.state.router.lock().await;
+            router.resolve_video_targets_for_originated(target_device_id.as_deref())
+        };
+        for (tx, pending) in targets {
+            send_video_frame_bounded(&tx, &pending, FRAME_KIND_SCREEN_FRAME, body.clone());
+        }
+        Ok(())
+    }
+
+    pub async fn send_camera_frame(
+        &self,
+        target_device_id: Option<String>,
+        frame: VideoStreamFrame,
+    ) -> Result<(), CoreError> {
+        let body = frame.encode_body();
+        if body.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::PayloadTooLarge {
+                size: body.len(),
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        let targets = {
+            let router = self.state.router.lock().await;
+            router.resolve_video_targets_for_originated(target_device_id.as_deref())
+        };
+        for (tx, pending) in targets {
+            send_video_frame_bounded(&tx, &pending, FRAME_KIND_CAMERA_FRAME, body.clone());
+        }
+        Ok(())
     }
 
     pub async fn send_file(
@@ -1882,6 +2803,25 @@ impl MeshNodeHandle {
         Ok(tid_str)
     }
 
+    pub async fn cancel_transfer(
+        &self,
+        transfer_id: String,
+        reason: String,
+    ) -> Result<(), CoreError> {
+        {
+            let mut mgr = self.state.transfers.lock().await;
+            let _ = mgr.handle_cancel(&transfer_id).await;
+        }
+        self.send_payload(
+            None,
+            PacketPayload::FileCancel {
+                transfer_id,
+                reason,
+            },
+        )
+        .await
+    }
+
     pub async fn post_notification(
         &self,
         notif_key: String,
@@ -1905,6 +2845,7 @@ impl MeshNodeHandle {
                 posted_at_ms: current_unix_ms(),
                 ongoing,
                 dismissible,
+                can_reply: false,
             },
         );
         self.state.send_originated_envelope(env).await
@@ -1918,6 +2859,19 @@ impl MeshNodeHandle {
             PacketPayload::NotificationDismiss { notif_key },
         );
         self.state.send_originated_envelope(env).await
+    }
+
+    pub async fn force_disconnect_all(&self) {
+        let senders: Vec<mpsc::Sender<OutboundFrame>> = {
+            let router = self.state.router.lock().await;
+            router.direct_peers.values().map(|p| p.tx.clone()).collect()
+        };
+        for tx in senders {
+            let _ = tx
+                .send(OutboundFrame::Close(1000, "forced_reconnect".into()))
+                .await;
+        }
+        self.state.peer_change_notify.notify_waiters();
     }
 
     pub async fn shutdown(&self) {
@@ -1940,6 +2894,7 @@ impl MeshNodeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::VideoCodec;
 
     fn test_config(
         device_id: &str,
@@ -1952,7 +2907,7 @@ mod tests {
             device_id: device_id.to_string(),
             device_name: format!("Name-{device_id}"),
             platform: PlatformKind::Linux,
-            app_version: "1.0.0".to_string(),
+            app_version: "2.0.0".to_string(),
             pairing_key: pairing_key.to_string(),
             listen_addr: if listen {
                 Some("127.0.0.1:0".parse().unwrap())
@@ -1961,8 +2916,9 @@ mod tests {
             },
             peer_urls,
             download_dir,
-            heartbeat_interval: Duration::from_secs(30),
+            heartbeat_interval: Duration::from_secs(15),
             clipboard_mode: "test_mode".to_string(),
+            max_clipboard_bytes: DEFAULT_MAX_CLIPBOARD_BYTES,
         }
     }
 
@@ -2018,11 +2974,11 @@ mod tests {
         .unwrap();
 
         wait_for_event(&mut hub_rx, Duration::from_secs(5), |e| {
-            matches!(e, MeshEvent::PeerPresenceUpdated(p) if p.device_id == "dev-a")
+            matches!(e, MeshEvent::PeerPresenceUpdated(p) if p.device_id == "dev-a" && p.transport_kind == TransportKind::Lan)
         })
         .await;
         wait_for_event(&mut a_rx, Duration::from_secs(5), |e| {
-            matches!(e, MeshEvent::PeerPresenceUpdated(p) if p.device_id == "dev-hub")
+            matches!(e, MeshEvent::PeerPresenceUpdated(p) if p.device_id == "dev-hub" && p.transport_kind == TransportKind::Lan)
         })
         .await;
 
@@ -2141,6 +3097,80 @@ mod tests {
         })
         .await;
 
+        // v2 features: ScreenControl + ScreenFrame relay (C -> Hub -> A) + Ring + OpenUrl
+        let sid = Uuid::new_v4();
+        node_a
+            .send_payload(
+                Some("dev-c".into()),
+                PacketPayload::ScreenControl {
+                    session_id: sid.to_string(),
+                    action: "start".into(),
+                    max_width: 1080,
+                    fps: 20,
+                    quality: 70,
+                    active: true,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        wait_for_event(&mut c_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::ScreenControlReceived { session_id, action, .. } if session_id == &sid.to_string() && action == "start")
+        })
+        .await;
+
+        let screen_frame = VideoStreamFrame {
+            session_id: sid,
+            frame_seq: 1,
+            timestamp_ms: 1765613214000,
+            width: 1080,
+            height: 2400,
+            codec: VideoCodec::Jpeg,
+            flags: 0x01,
+            data: Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        };
+        node_c
+            .send_screen_frame(Some("dev-a".into()), screen_frame.clone())
+            .await
+            .unwrap();
+        let ev_frame = wait_for_event(&mut a_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::ScreenFrameReceived { .. })
+        })
+        .await;
+        match ev_frame {
+            MeshEvent::ScreenFrameReceived { frame, .. } => assert_eq!(frame, screen_frame),
+            _ => unreachable!(),
+        }
+
+        node_a
+            .send_payload(
+                Some("dev-c".into()),
+                PacketPayload::RingDevice {
+                    enable: true,
+                    reason: "Find My Device".into(),
+                },
+            )
+            .await
+            .unwrap();
+        wait_for_event(&mut c_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::RingRequested { enable: true, .. })
+        })
+        .await;
+
+        node_a
+            .send_payload(
+                Some("dev-c".into()),
+                PacketPayload::OpenUrl {
+                    url: "https://example.com".into(),
+                },
+            )
+            .await
+            .unwrap();
+        wait_for_event(&mut c_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::OpenUrlRequested { url, .. } if url == "https://example.com")
+        })
+        .await;
+
         // Battery update propagates through hub
         node_c
             .update_local_battery(Some(72), Some(true), true)
@@ -2175,6 +3205,81 @@ mod tests {
 
         node_a.shutdown().await;
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn offline_outbound_queue_and_state_sync_reconciliation_on_reconnect() {
+        let dir_s = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+        let psk = "resync-test-psk";
+
+        let (server, mut s_rx) = MeshNode::start(test_config(
+            "dev-server",
+            psk,
+            true,
+            vec![],
+            dir_s.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let url = format!("ws://{}{}", server.local_listen_addr().unwrap(), WS_PATH);
+
+        // Publish clipboard on server BEFORE client connects (tests StateSyncRequest reconciliation!)
+        assert!(server
+            .publish_local_clipboard(ClipboardMime::PlainText, b"server-before-connect".to_vec())
+            .await
+            .unwrap());
+
+        let (client, mut c_rx) = MeshNode::start(test_config(
+            "dev-client",
+            psk,
+            false,
+            vec![url],
+            dir_c.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        // Client receives server's cached clipboard automatically via StateSyncRequest!
+        let ev = wait_for_event(&mut c_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::ClipboardReceived(_))
+        })
+        .await;
+        match ev {
+            MeshEvent::ClipboardReceived(c) => assert_eq!(c.bytes, b"server-before-connect"),
+            _ => unreachable!(),
+        }
+
+        // Now force disconnect all peers and immediately publish an OpenUrl while disconnected
+        // to test fast reconnect + offline outbound queue replay!
+        client.force_disconnect_all().await;
+        wait_for_event(&mut c_rx, Duration::from_secs(5), |e| {
+            matches!(e, MeshEvent::PeerDisconnected { device_id, .. } if device_id == "dev-server")
+        })
+        .await;
+
+        client
+            .send_payload(
+                None,
+                PacketPayload::OpenUrl {
+                    url: "https://bifrost.local/reconnected".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Client fast-reconnects (~250ms) and flushes the queued OpenUrl to server!
+        wait_for_event(&mut s_rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                MeshEvent::OpenUrlRequested { url, .. }
+                    if url == "https://bifrost.local/reconnected"
+            )
+        })
+        .await;
+
+        client.shutdown().await;
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -2214,7 +3319,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(close_code, Some(CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION)));
+        assert_eq!(
+            close_code,
+            Some(CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION))
+        );
         server.shutdown().await;
     }
 
@@ -2259,7 +3367,6 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let psk = "mutual-dial-psk";
 
-        // Bind A first to get port, then B dials A, and then test mutual link stability.
         let (node_a, mut a_rx) = MeshNode::start(test_config(
             "dev-a",
             psk,
@@ -2293,7 +3400,7 @@ mod tests {
         .await;
 
         // Now force A to also dial B simultaneously (creating a duplicate link in the preferred direction A -> B)
-        spawn_dialer_task(Arc::clone(&node_a.state), url_b);
+        spawn_dialer_task(Arc::clone(&node_a.state), url_b, Duration::ZERO);
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         // Both nodes must STILL be connected cleanly via the single surviving link
