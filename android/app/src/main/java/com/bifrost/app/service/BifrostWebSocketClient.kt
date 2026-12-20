@@ -209,6 +209,7 @@ class BifrostWebSocketClient(
     @Volatile
     private var pendingPongDeferred: CompletableDeferred<Long>? = null
 
+    private val txLock = Any()
     private val seenLock = Any()
     private val seenMsgIds = LinkedHashSet<String>()
 
@@ -262,14 +263,17 @@ class BifrostWebSocketClient(
                     if (hasConnectedOnce.getAndSet(1) == 1) {
                         reconnectCounter.incrementAndGet()
                     }
-                    backoffMs = INITIAL_BACKOFF_MS
                     try {
                         session.sessionClosed.await()
                     } finally {
                         cleanupSession(session.ws)
                     }
                     val durationMs = System.currentTimeMillis() - sessionStartMs
-                    backoffMs = if (durationMs > 5_000L) INITIAL_BACKOFF_MS else backoffMs
+                    backoffMs = if (durationMs > 5_000L) {
+                        INITIAL_BACKOFF_MS
+                    } else {
+                        (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+                    }
                 } else {
                     backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
                 }
@@ -292,13 +296,17 @@ class BifrostWebSocketClient(
         connectionLoopJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
-        handshakeComplete = false
-        activeCipher = null
-        currentRttMs = null
         pendingPongDeferred?.cancel()
         pendingPongDeferred = null
-        runCatching { activeWebSocket?.close(1000, "Service stopped") }
-        activeWebSocket = null
+        val wsToClose = synchronized(txLock) {
+            handshakeComplete = false
+            activeCipher = null
+            currentRttMs = null
+            val ws = activeWebSocket
+            activeWebSocket = null
+            ws
+        }
+        runCatching { wsToClose?.close(1000, "Service stopped") }
         unregisterNetworkCallback()
         synchronized(seenLock) { seenMsgIds.clear() }
         synchronized(replayLock) { replayBuffer.clear() }
@@ -309,54 +317,63 @@ class BifrostWebSocketClient(
         envelope: PacketEnvelope,
         bufferOnDisconnect: Boolean = true,
     ): Boolean {
-        val ws = activeWebSocket
-        val cipher = activeCipher
-        if (ws == null || cipher == null || !handshakeComplete) {
-            if (bufferOnDisconnect && isReplayable(envelope.payload)) {
-                enqueueForReplay(envelope)
-            }
+        val jsonBytes = try {
+            BifrostJson.encodeToString(PacketEnvelope.serializer(), envelope)
+                .toByteArray(Charsets.UTF_8)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to serialize control envelope", t)
             return false
         }
 
-        return try {
-            val jsonBytes = BifrostJson.encodeToString(PacketEnvelope.serializer(), envelope)
-                .toByteArray(Charsets.UTF_8)
-            val encrypted = cipher.sealFrame(BifrostConstants.FRAME_KIND_CONTROL, jsonBytes)
-            val ok = ws.send(encrypted.toByteString())
-            if (!ok && bufferOnDisconnect && isReplayable(envelope.payload)) {
-                enqueueForReplay(envelope)
+        val ok = synchronized(txLock) {
+            val ws = activeWebSocket
+            val cipher = activeCipher
+            if (ws == null || cipher == null || !handshakeComplete) {
+                false
+            } else {
+                try {
+                    val encrypted = cipher.sealFrame(BifrostConstants.FRAME_KIND_CONTROL, jsonBytes)
+                    ws.send(encrypted.toByteString())
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to encrypt/send control envelope", t)
+                    ws.close(BifrostConstants.CLOSE_PROTOCOL_VIOLATION, "Encrypt failure")
+                    false
+                }
             }
-            ok
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to encrypt/send control envelope", t)
-            if (bufferOnDisconnect && isReplayable(envelope.payload)) {
-                enqueueForReplay(envelope)
-            }
-            ws.close(BifrostConstants.CLOSE_PROTOCOL_VIOLATION, "Encrypt failure")
-            false
         }
+        if (!ok && bufferOnDisconnect && isReplayable(envelope.payload)) {
+            enqueueForReplay(envelope)
+        }
+        return ok
     }
 
     suspend fun sendFileChunk(chunk: FileChunkFrame): Boolean {
-        val ws = activeWebSocket ?: return false
-        val cipher = activeCipher ?: return false
+        val initialWs = activeWebSocket ?: return false
         if (!handshakeComplete) return false
 
         var waited = 0
-        while (ws.queueSize() > MAX_SEND_QUEUE_BYTES && waited < 200) {
+        while (initialWs.queueSize() > MAX_SEND_QUEUE_BYTES && waited < 200) {
             delay(25L)
             waited++
-            if (!handshakeComplete || activeWebSocket !== ws) return false
+            if (!handshakeComplete || activeWebSocket !== initialWs) return false
         }
 
-        return try {
-            val body = chunk.encodeBody()
-            val encrypted = cipher.sealFrame(BifrostConstants.FRAME_KIND_FILE_CHUNK, body)
-            ws.send(encrypted.toByteString())
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to encrypt/send file chunk", t)
-            ws.close(BifrostConstants.CLOSE_PROTOCOL_VIOLATION, "Chunk encrypt failure")
-            false
+        val body = chunk.encodeBody()
+        return synchronized(txLock) {
+            val ws = activeWebSocket
+            val cipher = activeCipher
+            if (ws == null || cipher == null || !handshakeComplete || ws !== initialWs) {
+                false
+            } else {
+                try {
+                    val encrypted = cipher.sealFrame(BifrostConstants.FRAME_KIND_FILE_CHUNK, body)
+                    ws.send(encrypted.toByteString())
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to encrypt/send file chunk", t)
+                    ws.close(BifrostConstants.CLOSE_PROTOCOL_VIOLATION, "Chunk encrypt failure")
+                    false
+                }
+            }
         }
     }
 
@@ -365,19 +382,23 @@ class BifrostWebSocketClient(
      * WebSocket outbound buffer is congested so control messages stay low-latency.
      */
     fun sendVideoFrame(frameKind: Byte, frame: VideoStreamFrame): Boolean {
-        val ws = activeWebSocket ?: return false
-        val cipher = activeCipher ?: return false
-        if (!handshakeComplete) return false
-        if (ws.queueSize() > MAX_VIDEO_QUEUE_BYTES) {
-            return false
-        }
-        return try {
-            val body = frame.encodeBody()
-            val encrypted = cipher.sealFrame(frameKind, body)
-            ws.send(encrypted.toByteString())
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to send video frame (0x%02x): ${t.message}".format(frameKind))
-            false
+        val body = frame.encodeBody()
+        return synchronized(txLock) {
+            val ws = activeWebSocket
+            val cipher = activeCipher
+            if (ws == null || cipher == null || !handshakeComplete) {
+                false
+            } else if (ws.queueSize() > MAX_VIDEO_QUEUE_BYTES) {
+                false
+            } else {
+                try {
+                    val encrypted = cipher.sealFrame(frameKind, body)
+                    ws.send(encrypted.toByteString())
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to send video frame (0x%02x): ${t.message}".format(frameKind))
+                    false
+                }
+            }
         }
     }
 
@@ -474,12 +495,14 @@ class BifrostWebSocketClient(
         }
 
         if (won != null) {
-            activeWebSocket = won.ws
-            activeCipher = won.cipher
-            currentTransportKind = won.transportKind
-            currentRttMs = null
-            lastRxActivityMs = System.currentTimeMillis()
-            handshakeComplete = true
+            synchronized(txLock) {
+                activeWebSocket = won.ws
+                activeCipher = won.cipher
+                currentTransportKind = won.transportKind
+                currentRttMs = null
+                lastRxActivityMs = System.currentTimeMillis()
+                handshakeComplete = true
+            }
 
             callbacks.onConnectionStateChanged(
                 ConnectionState.Connected(won.endpoint, won.serverDeviceId)
@@ -659,7 +682,11 @@ class BifrostWebSocketClient(
                                 PacketEnvelope.serializer(),
                                 jsonText,
                             )
-                            handleDecodedEnvelope(envelope)
+                            runCatching {
+                                handleDecodedEnvelope(envelope)
+                            }.onFailure { err ->
+                                Log.e(TAG, "Callback error handling ${envelope.payload::class.simpleName}: ${err.message}", err)
+                            }
                         }
                         BifrostConstants.FRAME_KIND_FILE_CHUNK -> {
                             val chunk = FileChunkFrame.decodeBody(body)
@@ -858,14 +885,16 @@ class BifrostWebSocketClient(
     }
 
     private fun cleanupSession(ws: WebSocket) {
-        if (activeWebSocket === ws) {
-            heartbeatJob?.cancel()
-            heartbeatJob = null
-            pendingPongDeferred?.cancel()
-            pendingPongDeferred = null
-            handshakeComplete = false
-            activeCipher = null
-            activeWebSocket = null
+        synchronized(txLock) {
+            if (activeWebSocket === ws) {
+                heartbeatJob?.cancel()
+                heartbeatJob = null
+                pendingPongDeferred?.cancel()
+                pendingPongDeferred = null
+                handshakeComplete = false
+                activeCipher = null
+                activeWebSocket = null
+            }
         }
     }
 

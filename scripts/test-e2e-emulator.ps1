@@ -151,10 +151,24 @@ function Get-PeSubsystem {
     }
 }
 
+function Invoke-NativeCapture {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        return (& $FilePath @Arguments 2>&1)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Get-OnlineEmulatorSerial {
-    $lines = & $script:AdbExe devices 2>&1
+    $lines = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments @("devices")
     foreach ($line in $lines) {
-        if ($line -match '^(emulator-\d+)\s+device\b') {
+        if ("$line" -match '^(emulator-\d+)\s+device\b') {
             return $Matches[1]
         }
     }
@@ -162,9 +176,9 @@ function Get-OnlineEmulatorSerial {
 }
 
 function Get-AnyEmulatorSerial {
-    $lines = & $script:AdbExe devices 2>&1
+    $lines = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments @("devices")
     foreach ($line in $lines) {
-        if ($line -match '^(emulator-\d+)\s+\S+') {
+        if ("$line" -match '^(emulator-\d+)\s+\S+') {
             return $Matches[1]
         }
     }
@@ -180,7 +194,7 @@ function Ensure-EmulatorReady {
         return
     }
 
-    $avdRaw = & $script:EmulatorExe -list-avds 2>&1
+    $avdRaw = Invoke-NativeCapture -FilePath $script:EmulatorExe -Arguments @("-list-avds")
     $avds = New-Object System.Collections.Generic.List[string]
     foreach ($line in $avdRaw) {
         $trimmed = "$line".Trim()
@@ -256,7 +270,7 @@ function Ensure-EmulatorReady {
 function Invoke-Adb {
     param([string[]]$Arguments)
     $allArgs = @("-s", $script:Serial) + $Arguments
-    $output = & $script:AdbExe @allArgs 2>&1
+    $output = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments $allArgs
     if ($LASTEXITCODE -ne 0) {
         throw "adb $($allArgs -join ' ') failed (exit $LASTEXITCODE): $($output -join [Environment]::NewLine)"
     }
@@ -283,7 +297,7 @@ function Invoke-DesktopPost {
 function Get-AndroidE2eState {
     Invoke-Adb @("shell", "am", "broadcast", "-n", "com.bifrost.app/.debug.BifrostDebugReceiver", "-a", "com.bifrost.app.DEBUG_DUMP_STATE") | Out-Null
     Start-Sleep -Milliseconds 250
-    $raw = & $script:AdbExe -s $script:Serial exec-out run-as com.bifrost.app cat files/e2e_state.json 2>&1
+    $raw = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments @("-s", $script:Serial, "exec-out", "run-as", "com.bifrost.app", "cat", "files/e2e_state.json")
     if ($LASTEXITCODE -ne 0) {
         return $null
     }
@@ -395,25 +409,26 @@ function New-Test16x16PngBytes {
         $Out.AddRange($typeBytes)
         if ($Data.Length -gt 0) { $Out.AddRange($Data) }
 
-        # IEEE CRC-32 over chunk type + data
-        [uint32]$crc = 0xFFFFFFFF
+        # IEEE CRC-32 over chunk type + data (use int64 literals to avoid PS 5.1 signed int32 hex overflow)
+        [uint64]$crc = 0xFFFFFFFFL
+        [uint64]$poly = 0xEDB88320L
         foreach ($b in $typeBytes) {
-            $crc = $crc -bxor [uint32]$b
+            $crc = $crc -bxor [uint64]$b
             for ($i = 0; $i -lt 8; $i++) {
-                if (($crc -band 1) -ne 0) { $crc = ($crc -shr 1) -bxor 0xEDB88320 } else { $crc = $crc -shr 1 }
+                if (($crc -band 1L) -ne 0L) { $crc = ($crc -shr 1) -bxor $poly } else { $crc = $crc -shr 1 }
             }
         }
         foreach ($b in $Data) {
-            $crc = $crc -bxor [uint32]$b
+            $crc = $crc -bxor [uint64]$b
             for ($i = 0; $i -lt 8; $i++) {
-                if (($crc -band 1) -ne 0) { $crc = ($crc -shr 1) -bxor 0xEDB88320 } else { $crc = $crc -shr 1 }
+                if (($crc -band 1L) -ne 0L) { $crc = ($crc -shr 1) -bxor $poly } else { $crc = $crc -shr 1 }
             }
         }
-        $crc = $crc -bxor 0xFFFFFFFF
-        $Out.Add([byte](($crc -shr 24) -band 0xFF))
-        $Out.Add([byte](($crc -shr 16) -band 0xFF))
-        $Out.Add([byte](($crc -shr 8) -band 0xFF))
-        $Out.Add([byte]($crc -band 0xFF))
+        $crc = ($crc -bxor 0xFFFFFFFFL) -band 0xFFFFFFFFL
+        $Out.Add([byte](($crc -shr 24) -band 0xFFL))
+        $Out.Add([byte](($crc -shr 16) -band 0xFFL))
+        $Out.Add([byte](($crc -shr 8) -band 0xFFL))
+        $Out.Add([byte]($crc -band 0xFFL))
     }
 
     $png = New-Object System.Collections.Generic.List[byte]
@@ -535,15 +550,16 @@ enable_tray = false
     Write-Info "Starting bifrost-desktop.exe --headless on port $Port (control port $ControlPort)..."
     $desktopArgs = @(
         "--headless",
-        "--config", $configPath,
-        "--log-file", $logPath,
+        "--config", "`"$configPath`"",
+        "--log-file", "`"$logPath`"",
         "--e2e-control-port", "$ControlPort"
     )
     $script:DesktopProc = Start-Process -FilePath $DesktopExe -ArgumentList $desktopArgs -PassThru -WindowStyle Hidden
 
     Wait-Until -Description "Desktop E2E control server GET /status" -TimeoutSec 20 -Condition {
         if ($script:DesktopProc.HasExited) {
-            throw "bifrost-desktop.exe exited prematurely with code $($script:DesktopProc.ExitCode)."
+            $logTail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 30) -join "`n" } else { "<no log>" }
+            throw "bifrost-desktop.exe exited prematurely with code $($script:DesktopProc.ExitCode). Log:`n$logTail"
         }
         $st = Invoke-DesktopGet "/status"
         return ($null -ne $st)
@@ -695,10 +711,16 @@ enable_tray = false
             $acks = Get-PropValue $dState @("received_acks")
             if ($null -ne $acks) {
                 foreach ($ack in $acks) {
-                    $ackTid = Get-PropValue $ack @("transfer_id")
-                    $ackVerified = Get-PropValue $ack @("verified")
-                    if (($ackVerified -eq $true) -and ([string]::IsNullOrWhiteSpace($sentTransferId) -or ($ackTid -eq $sentTransferId))) {
-                        return $true
+                    if ($ack -is [string]) {
+                        if ([string]::IsNullOrWhiteSpace($sentTransferId) -or ($ack -eq $sentTransferId)) {
+                            return $true
+                        }
+                    } else {
+                        $ackTid = Get-PropValue $ack @("transfer_id")
+                        $ackVerified = Get-PropValue $ack @("verified")
+                        if (($ackVerified -eq $true) -and ([string]::IsNullOrWhiteSpace($sentTransferId) -or ($ackTid -eq $sentTransferId))) {
+                            return $true
+                        }
                     }
                 }
             }
@@ -730,6 +752,15 @@ enable_tray = false
         Write-Pass "Test 3: Bidirectional Chunked File Transfer (300 KiB)" "Desktop <-> Emulator SHA-256 & FileAck verified"
     } catch {
         Write-Fail "Test 3: Bidirectional Chunked File Transfer (300 KiB)" $_.Exception.Message
+        try {
+            $aDiag = Get-AndroidE2eState | ConvertTo-Json -Depth 6 -Compress
+            $dDiag = Invoke-DesktopGet "/status" | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "[DIAG] Android state: $aDiag"
+            Write-Host "[DIAG] Desktop state: $dDiag"
+            $logcat = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments @("-s", $script:Serial, "logcat", "-d", "-t", "60")
+            $bifrostLines = $logcat | Where-Object { "$_" -match "Bifrost|bifrost" } | Select-Object -Last 25
+            Write-Host "[DIAG] Android logcat:`n$($bifrostLines -join "`n")"
+        } catch {}
         throw
     }
 
@@ -808,6 +839,15 @@ enable_tray = false
         Write-Pass "Test 5: v2 Interconnectivity (RingDevice & OpenUrl)" "Ring on/off & OpenUrl verified"
     } catch {
         Write-Fail "Test 5: v2 Interconnectivity (RingDevice & OpenUrl)" $_.Exception.Message
+        try {
+            $aDiag = Get-AndroidE2eState | ConvertTo-Json -Depth 6 -Compress
+            $dDiag = Invoke-DesktopGet "/status" | ConvertTo-Json -Depth 6 -Compress
+            Write-Host "[DIAG] Android state: $aDiag"
+            Write-Host "[DIAG] Desktop state: $dDiag"
+            $logcat = Invoke-NativeCapture -FilePath $script:AdbExe -Arguments @("-s", $script:Serial, "logcat", "-d", "-t", "60")
+            $bifrostLines = $logcat | Where-Object { "$_" -match "Bifrost|bifrost" } | Select-Object -Last 25
+            Write-Host "[DIAG] Android logcat:`n$($bifrostLines -join "`n")"
+        } catch {}
         throw
     }
 

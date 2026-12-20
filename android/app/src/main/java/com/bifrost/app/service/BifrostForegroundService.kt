@@ -271,6 +271,9 @@ class BifrostForegroundService : LifecycleService() {
     private lateinit var notificationManager: NotificationManager
     private lateinit var wsClient: BifrostWebSocketClient
     private lateinit var transferManager: BifrostIncomingTransferManager
+    private val incomingTransferExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "bifrost-rx-transfer").apply { isDaemon = true }
+    }
     private lateinit var ringAlertManager: RingAlertManager
     private lateinit var screenMirrorStreamer: ScreenMirrorStreamer
     private lateinit var remoteInputInjector: RemoteInputInjector
@@ -813,7 +816,7 @@ class BifrostForegroundService : LifecycleService() {
                     sendFileAck(envelope.originId, payload.transferId, false, false, "sync_paused")
                     return
                 }
-                lifecycleScope.launch(Dispatchers.IO) {
+                incomingTransferExecutor.execute {
                     try {
                         val progress = transferManager.handleOffer(envelope.originId, payload)
                         BifrostRepository.upsertTransfer(progress)
@@ -825,7 +828,7 @@ class BifrostForegroundService : LifecycleService() {
                 }
             }
             is PacketPayload.FileComplete -> {
-                lifecycleScope.launch(Dispatchers.IO) {
+                incomingTransferExecutor.execute {
                     val originId = transferManager.originForTransfer(payload.transferId)
                         ?: envelope.originId
                     try {
@@ -869,8 +872,10 @@ class BifrostForegroundService : LifecycleService() {
                 }
             }
             is PacketPayload.FileCancel -> {
-                transferManager.handleCancel(payload.transferId)
-                BifrostRepository.addLog("Transfer cancelled: ${payload.transferId.take(8)}")
+                incomingTransferExecutor.execute {
+                    transferManager.handleCancel(payload.transferId)
+                    BifrostRepository.addLog("Transfer cancelled: ${payload.transferId.take(8)}")
+                }
             }
             is PacketPayload.FileAck -> {
                 val status = if (payload.verified) "verified" else "failed (${payload.error})"
@@ -1029,14 +1034,16 @@ class BifrostForegroundService : LifecycleService() {
     }
 
     private fun handleIncomingChunk(chunk: FileChunkFrame) {
-        try {
-            val progress = transferManager.handleChunk(chunk)
-            BifrostRepository.upsertTransfer(progress)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Chunk error for ${chunk.transferId}: ${t.message}")
-            val originId = transferManager.originForTransfer(chunk.transferId.toString())
-            if (originId != null) {
-                sendFileAck(originId, chunk.transferId.toString(), false, false, t.message)
+        incomingTransferExecutor.execute {
+            try {
+                val progress = transferManager.handleChunk(chunk)
+                BifrostRepository.upsertTransfer(progress)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Chunk error for ${chunk.transferId}: ${t.message}")
+                val originId = transferManager.originForTransfer(chunk.transferId.toString())
+                if (originId != null) {
+                    sendFileAck(originId, chunk.transferId.toString(), false, false, t.message)
+                }
             }
         }
     }

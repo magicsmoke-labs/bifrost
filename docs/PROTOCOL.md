@@ -353,7 +353,7 @@ Identical to v1 with default payload ceiling raised to `16 MiB` (`DEFAULT_MAX_CL
 
 ### 7.2 VideoStreamFrame Binary Vector (v2)
 - `session_id = 01020304-0506-0708-090a-0b0c0d0e0f10`
-- `frame_seq = 7`, `timestamp_ms = 1765613214000`, `width = 1080`, `height = 2400`, `codec = 0x01 (JPEG)`, `flags = 0x01 (keyframe)`, `data = [0xFF, 0xD8, 0xFF, 0xD9]`
+- `frame_seq = 7`, `timestamp_ms = 1765615955792` (`0x0000019b16e96f50`), `width = 1080`, `height = 2400`, `codec = 0x01 (JPEG)`, `flags = 0x01 (keyframe)`, `data = [0xFF, 0xD8, 0xFF, 0xD9]`
 - Expected 38-byte body hex:
   `0102030405060708090a0b0c0d0e0f10000000070000019b16e96f50043809600101ffd8ffd9`
 

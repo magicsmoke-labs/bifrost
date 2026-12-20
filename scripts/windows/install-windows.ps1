@@ -77,7 +77,7 @@ Copy-Item -LiteralPath "$BuiltExe" -Destination "$InstalledExe" -Force
 if (-not (Test-Path -LiteralPath "$ConfigPath")) {
     Write-Host "==> Initializing default configuration at '$ConfigPath'..."
     New-Item -ItemType Directory -Force -Path "$ConfigDir" | Out-Null
-    & "$InstalledExe" --init-config
+    & "$InstalledExe" --init-config | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "bifrost-desktop --init-config failed with exit code $LASTEXITCODE."
     }

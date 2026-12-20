@@ -1,26 +1,35 @@
-# Bifrost v1
+# Bifrost v2
 
-**Bifrost** is a lightweight, zero-polling, ultra-low-battery, multi-device interconnectivity suite for **Windows**, **Linux (Wayland/X11)**, and **Android** — built to replace bloated, polling-heavy tools with an event-driven encrypted mesh/relay system.
+**Bifrost v2** is a lightweight, zero-polling, ultra-low-battery, Xiaomi HyperConnect-class cross-OS interconnectivity suite for **Windows**, **Linux (Wayland/X11)**, and **Android** — combining a native dark-mode Rust GUI (`eframe`/`egui`), a silent zero-console background daemon, bulletproof LAN/Tailscale failover, and full cross-device screen mirroring, camera, media, call, clipboard, notification, and file-drop parity.
 
 ---
 
-## Key Architecture & Features
+## What's New in v2
 
-- **Encrypted WebSocket Mesh & Multi-Hop Relay (3+ Simultaneous Devices)**
-  - Mutual ephemeral **X25519 + Pre-Shared Key (PSK) + RFC 5869 HKDF-SHA256 + directional AES-256-GCM** transport over WebSocket (`ws://<host>:9477/v1/bifrost`) with strict monotonic 64-bit sequence counters and AAD authentication (`docs/PROTOCOL.md`).
-  - Explicit LAN and Tailscale/VPN peering (`peer_urls`) with **zero mDNS/SSDP broadcast spam** and exponential backoff reconnect (`1s..60s` desktop, `2s..120s` network-gated Android).
-  - Any desktop daemon can act simultaneously as a Hub/Relay and Peer, forwarding control packets (`hop_count < max_hops`) with a `4,096`-entry `msg_id` dedup ring and relaying binary file chunks in **`O(1)` RAM**.
-- **Zero-Polling Native OS Hooks (`0%` Idle CPU)**
-  - **Windows**: Dedicated `HWND_MESSAGE` window using `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`), native WinRT Toast notifications with bi-directional dismiss sync (plus `Shell_NotifyIconW` fallback), pure Win32 System Tray UI with native `GetOpenFileNameW` file picker, and `GetSystemPowerStatus` battery telemetry.
-  - **Linux**: Native Wayland `zwlr_data_control_manager_v1` (`wayland-client` + `wayland-protocols-wlr`) with automatic pure-Rust X11 `XFixes` (`x11rb`) fallback, native D-Bus `org.freedesktop.Notifications` (`zbus`) with `NotificationClosed` dismiss sync, `ksni` StatusNotifierItem tray, and `/sys/class/power_supply` battery telemetry.
-  - **Android (Kotlin + Jetpack Compose)**: Single persistent `BifrostForegroundService` (`connectedDevice|dataSync`) with adaptive keepalive (`60s` screen-on / `120s` screen-off), dynamic unregistering of `ACTION_BATTERY_CHANGED` while screen is OFF (Doze-friendly), `BifrostNotificationListenerService`, and dual-mode **Privileged/Root + Non-Root** clipboard engines.
-- **Strict 3-Layer Clipboard Loop Prevention**
-  - Bi-directional **UTF-8 text** and **PNG image** sync (up to `8 MiB`).
-  - Prevents infinite sync loops via **SHA-256 payload hashing**, **decoded RGBA8 pixel alias hashing** (eliminating OS PNG re-encoding echo loops), a 5-second echo suppression window, and deterministic **`(lamport_ts, origin_id)` total-order conflict resolution**.
-- **Chunked, Hash-Verified Streaming File Drop**
-  - Streams files in `64 KiB` binary frames (`0x02`) directly to `<downloads>/<sanitized>.<transfer_id>.bifrost.part` in constant RAM, verifying per-chunk and full-file SHA-256 before atomic rename (with path-traversal sanitization and `0-byte` file support).
-- **Android-to-Desktop Notification Mirroring & Live Presence**
-  - Mirrors Android notifications to all connected desktops with **bi-directional dismiss sync**, plus live device presence & battery/charging indicators in the desktop tray and Android app.
+- **True Zero-Console Background Daemon (Windows & Linux)**
+  - Compiled on Windows with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` (verified PE subsystem `2` / `WINDOWS_GUI`) — spawns **zero** `cmd`/`conhost` window on launch or logon autostart.
+  - CLI invocations (`--generate-key`, `--init-config`, `--help`, `--version`, `--headless`) automatically attach to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) while preserving redirected pipes.
+  - All `tracing` logs rotate cleanly on disk (`%LOCALAPPDATA%\bifrost\bifrost.log` on Windows, `~/.local/state/bifrost/bifrost.log` on Linux; `5 MiB` rotation).
+  - Closing the desktop GUI hides it to the system tray (`0%` idle CPU/GPU). Only clicking **Quit Bifrost** in the tray menu exits the daemon.
+- **Native Dark-Mode Desktop GUI (`eframe` / `egui` — 6 Built-In Views)**
+  - Left-clicking the system tray icon toggles the dashboard open/hidden (`--minimized` starts hidden in tray; `--headless` runs daemon-only):
+  1. **Mesh Hub (Devices)**: Live peer cards with OS, battery %, charging state, **LAN vs Tailscale** transport pill, live RTT (`ms`), and quick actions (**Mirror Screen**, **Send File**, **Remote Camera**, **Find / Ring Device**, **Open URL**).
+  2. **Clipboard Hub**: Bidirectional UTF-8 text & PNG image thumbnail history (up to 50 items) with 1-click Re-Copy, Clear, and Pause Sync.
+  3. **File Transfer**: Native window drag-and-drop onto the GUI, peer selector / broadcast, live progress bars with `MB/s` speed, Cancel, transfer history, and **Open Downloads Folder**.
+  4. **Screen Mirroring (Home Screen+) & Remote Camera**: Resizable interactive canvas decoding live `0x03`/`0x04` binary JPEG/PNG frames with mouse click/drag-to-touch (`tap`/`swipe`), scroll wheel, keyboard text input, quick nav bar (**Back**, **Home**, **Recents**, **Lock/Unlock**, FPS/Quality selector), plus **Remote Camera** front/rear toggle and 1-click **Capture Photo to PC**.
+  5. **Notifications, Calls & Media**: Mirrored Android notifications with **Dismiss** and inline **Quick Reply**, incoming/active call banner (**Mute Ring / Decline / Dismiss**), and bidirectional **Media Session** controller (Windows SMTC / Linux MPRIS D-Bus).
+  6. **Settings & QR Pairing**: Crisp vector-rendered scannable **QR code** encoding the desktop's auto-detected LAN + Tailscale `ws://` endpoints and PSK (`QrPairingPayload`), plus settings for Max Clipboard Size (default `16 MiB`), Autostart, Download Directory, and Peer URLs.
+- **Bulletproof Connection Reliability**
+  - **Dual-Path LAN / Tailscale Racing**: Automatically prefers LAN (`0ms`) over Tailscale (`300ms` stagger) for high-bandwidth streams and fails over seamlessly when off-LAN.
+  - **Fast Dead-Peer Detection**: TCP `SO_KEEPALIVE` + `TCP_NODELAY`, `15s` active / `60s` idle `Ping`/`Pong` with a strict **`5s` pong timeout**, and live `rtt_ms` telemetry.
+  - **Zero-Loss Outbound Queue & Instant Resync**: Buffers up to `64` control/clipboard envelopes during brief drops, reconnects with jittered exponential backoff (`250ms..5s` cap), and reconciles state automatically via `state_sync_request`.
+  - **Android Network Transition Resilience**: `ConnectivityManager.NetworkCallback` re-evaluates endpoints immediately on Wi-Fi/5G switches without waking during Doze.
+- **HyperConnect Feature Parity on Android (`com.bifrost.app`)**
+  - **16 MiB Image Clipboard & HyperOS Screenshot Auto-Sync**: Resolves `content://` `image/*` URIs to PNG bytes (up to `16 MiB`) and watches `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` (`Screenshots/`, enabled by default) to auto-sync HyperOS screenshots to desktops with SHA-256 deduplication.
+  - **Screen Mirroring & Remote Input**: `MediaProjection` `VirtualDisplay` adaptive JPEG streamer (plus Root `su` `screencap` fallback) and Root `su` `input` / optional `BifrostInputAccessibilityService` gesture injector.
+  - **Cross-Device CameraX**: Live camera preview (`0x04`) + 1-click photo capture to desktop clipboard & Downloads.
+  - **QR Code Pairing Scanner**: Built-in CameraX + pure-Java ZXing QR scanner in the **Pairing** tab — scan the desktop QR to pair in one step.
+  - **Find My Device (Ring)**, **URL Handoff** (`http://`/`https://` validated), **Notification Quick-Reply**, **MediaSession**, and **Call State** mirroring.
 
 ---
 
@@ -30,124 +39,85 @@
 bifrost/
 ├── Cargo.toml            # Rust workspace root (`core`, `desktop`, `tests`)
 ├── docs/
-│   ├── ARCHITECTURE.md   # System architecture & locked `bifrost-core` Rust API
-│   └── PROTOCOL.md       # Byte-exact wire protocol & Section 7 crypto test vector
-├── core/                 # `bifrost-core`: crypto, protocol, dedup, transfer, mesh
-├── desktop/              # `bifrost-desktop`: Windows + Linux daemon & system tray
-├── tests/                # `bifrost-tests`: 3+ node real-socket integration suite
+│   ├── ARCHITECTURE.md   # v2 architecture, GUI design, & locked `bifrost-core` API
+│   └── PROTOCOL.md       # Byte-exact v2 wire protocol, 0x03/0x04 frames, QR schema & vectors
+├── core/                 # `bifrost-core`: crypto, v2 protocol, dedup, transfer, mesh/relay
+├── desktop/              # `bifrost-desktop`: silent Windows/Linux daemon, egui GUI, SMTC/MPRIS
+├── tests/                # `bifrost-tests`: 12 real-socket multi-node integration tests
 ├── android/              # Kotlin + Jetpack Compose app (`com.bifrost.app`) + `:xposed-stub`
-└── scripts/              # Windows/Linux installers, systemd unit, build helpers
+└── scripts/              # Windows/Linux installers, systemd unit, build helpers, Emulator E2E runner
 ```
 
 ---
 
-## Building & Testing
+## Building, Testing & Live Emulator E2E
 
 ### Desktop (Windows & Linux — Rust)
-Requires Rust stable (`1.80+`, MSVC Build Tools on Windows).
-
 ```bash
-# Check entire workspace (core, desktop, tests)
+# Check entire workspace (0 warnings)
 cargo check --workspace --all-targets
 
-# Run all unit tests + live 3+ node multi-device mesh integration tests
+# Run all unit tests + 12 live 3+ node mesh integration tests
 cargo test --workspace
 
-# Build release desktop binary
+# Build silent release desktop binary (WINDOWS_GUI subsystem on Windows)
 cargo build --release -p bifrost-desktop
 ```
 
-Or use the cross-platform helpers:
-- **Windows**: `.\scripts\build-all.ps1`
-- **Linux**: `./scripts/build-all.sh`
-
 ### Android (Kotlin + Jetpack Compose)
-Requires JDK 17/21 and Android SDK (`compileSdk = 35`).
-
 ```bash
 cd android
-# Run JUnit crypto, protocol, and clipboard state-machine unit tests
-./gradlew testDebugUnitTest
+# Run JUnit crypto, protocol v2, QR, and clipboard unit tests
+./gradlew --no-daemon testDebugUnitTest
 
-# Build debug APK (outputs to android/app/build/outputs/apk/debug/app-debug.apk)
-./gradlew assembleDebug
+# Build debug APK (android/app/build/outputs/apk/debug/app-debug.apk) and verify lint
+./gradlew --no-daemon assembleDebug lintDebug
+```
 
-# Run Android Lint verification
-./gradlew lintDebug
+### Live Android Studio Emulator End-to-End Test (Windows)
+```powershell
+# Verifies WINDOWS_GUI PE subsystem, boots an available Android AVD headless, installs app-debug.apk,
+# forwards tcp:9477 via adb reverse, and verifies live encrypted handshake, bidirectional text+PNG clipboard,
+# bidirectional 300 KiB SHA-256 file drops, forced disconnect/reconnect recovery, RingDevice, and OpenUrl.
+.\scripts\test-e2e-emulator.ps1
 ```
 
 ---
 
-## Installation & Configuration
+## Installation & Quick-Start Pairing
 
 ### Windows
 ```powershell
-# Builds release binary, installs to %LOCALAPPDATA%\Bifrost, generates %APPDATA%\Bifrost\bifrost.toml,
-# registers HKCU logon autorun and WinRT AUMID (Bifrost.Desktop) for native toast notifications.
+# Builds release bifrost-desktop.exe, installs to %LOCALAPPDATA%\Bifrost, initializes %APPDATA%\Bifrost\bifrost.toml,
+# registers silent HKCU logon autostart (--minimized), and registers WinRT Toast AUMID (Bifrost.Desktop).
 .\scripts\windows\install-windows.ps1
 
-# Uninstall (add -PurgeConfig to also delete %APPDATA%\Bifrost)
+# Uninstall (add -PurgeConfig to also remove %APPDATA%\Bifrost)
 .\scripts\windows\uninstall-windows.ps1
 ```
 
 ### Linux (systemd User Service)
 ```bash
-# Builds release binary, installs ~/.local/bin/bifrost-desktop, creates ~/.config/bifrost/bifrost.toml,
-# installs and enables ~/.config/systemd/user/bifrost.service.
 ./scripts/linux/install-linux.sh
 ```
 
-### Pairing 3+ Devices (LAN & Tailscale/VPN)
-1. Generate a shared 64-character hex pairing key on any desktop:
-   ```bash
-   bifrost-desktop --generate-key
-   ```
-2. Configure `bifrost.toml` on each desktop (`%APPDATA%\Bifrost\bifrost.toml` on Windows, `~/.config/bifrost/bifrost.toml` on Linux):
-   ```toml
-   device_id = "dev-win-hub"
-   device_name = "Workstation"
-   pairing_key = "<paste-64-hex-pairing-key>"
-   listen_addr = "0.0.0.0:9477"
-   download_dir = "C:\\Users\\you\\Downloads\\Bifrost"
-   heartbeat_secs = 60
-   enable_notifications = true
-   enable_tray = true
+### 1-Scan QR Pairing (Desktop <-> Android)
+1. Left-click the **Bifrost** system tray icon on Windows or Linux to open the dashboard.
+2. Open **Settings & QR Pairing** — Bifrost automatically lists your LAN and Tailscale `ws://<ip>:9477/v1/bifrost` endpoints and renders a scannable QR code.
+3. On Android, open **Bifrost -> Pairing -> Scan Desktop QR**, point at the QR code, and tap **Save & Connect**.
 
-   # Explicit LAN and/or Tailscale peer endpoints (zero mDNS spam):
-   peer_urls = [
-     "ws://100.64.0.12:9477/v1/bifrost",
-     "ws://192.168.1.42:9477/v1/bifrost",
-   ]
-   ```
-3. On a second desktop (e.g. Linux laptop), set a unique `device_id`, the **same `pairing_key`**, and point `peer_urls` to the Windows hub's LAN and Tailscale IPs (`ws://<ip>:9477/v1/bifrost`).
-4. On Android, open **Bifrost -> Pairing**, enter the same `pairing_key`, add both your LAN and Tailscale hub WebSocket URLs (Bifrost fails over automatically across endpoints), and tap **Save & Connect**.
+### GUI & Tray Shortcuts
+- **Left-click Tray Icon**: Toggle Bifrost dashboard visible / hidden.
+- **Close Window (`X`)**: Hides dashboard to tray (`0%` idle GPU/CPU); daemon keeps syncing.
+- **Drag & Drop Files**: Drop any file directly onto the **File Transfer** view to stream it to the selected peer or all devices.
+- **Right-click Tray -> Quit Bifrost**: Gracefully shuts down the daemon.
 
 ---
 
-## Android 14/15+ Setup Guide
+## Android 14/15/16+ Setup Guide
 
-### 1. Privileged / Root Clipboard Mode (Invisible Background Sync on Android 14+)
-Android 10–15 restricts non-foreground apps from reading the system clipboard. Bifrost supports **two zero-polling privileged backends** in **Setup -> Clipboard Mode**:
-
-- **Option A — Root (`su` + `app_process` Binder Daemon) [Magisk / KernelSU / APatch]**:
-  1. Select **Auto** or **Privileged Root (`su` + `app_process`)** in the **Setup** tab.
-  2. Grant superuser access when prompted.
-  3. Bifrost runs `cmd appops set com.bifrost.app READ_CLIPBOARD allow` and starts a single persistent, zero-polling `app_process` helper (`com.bifrost.app.clipboard.PrivilegedClipboardMain`) that attaches an `IOnPrimaryClipChangedListener` Binder callback directly to `IClipboard` and streams clipboard events over an abstract `LocalSocket` (`bifrost_priv_clip`).
-- **Option B — Built-in LSPosed / Xposed Module**:
-  1. Enable **Bifrost** inside **LSPosed Manager** with scope **`System Framework` (`android`)**.
-  2. Reboot the device.
-  3. Bifrost's built-in hook (`com.bifrost.app.clipboard.xposed.BifrostXposedInit`) whitelists `com.bifrost.app` inside `ClipboardService.clipboardAccessAllowed`, allowing native background `ClipboardManager` sync without spawning a root helper process.
-
-### 2. Clean Non-Root Fallback Mode
-Even without root or LSPosed:
-- **Desktop -> Android** clipboard sync works **automatically in the background** via `ClipboardManager.setPrimaryClip`.
-- **Android -> Desktop** clipboard sync works via 4 zero-friction triggers:
-  1. **Automatic Window Focus Sync** whenever Bifrost is opened.
-  2. **Quick Settings Tile** (`Push to Bifrost`) — add the tile to Android's notification shade for 1-tap background capture via a transparent focus trampoline.
-  3. **Foreground Notification Action** (`Sync Clipboard` button).
-  4. **Android Share Sheet** (`Share -> Bifrost`) for text, images, and file drops.
-
-### 3. Notification Mirroring & Battery Optimization
-In the **Setup** tab:
-1. Tap **Notification Access** and enable **Bifrost Notification Mirror** (required for Android-to-Desktop notification mirroring and remote dismissal).
-2. Tap **Unrestricted Battery** so Android does not kill the single persistent `BifrostForegroundService` during long idle sessions (Bifrost automatically drops to a 120s heartbeat and unregisters battery broadcasts whenever the screen is OFF).
+- **Privileged / Root Clipboard Mode (`Setup -> Clipboard Mode`)**:
+  - **Root (`su` + `app_process` Binder Daemon)** [Magisk / KernelSU / APatch]: Grants `READ_CLIPBOARD` appops and runs a single zero-polling `IClipboard` Binder listener over `LocalSocket("bifrost_priv_clip")`, plus enables root `input` injection for Screen Mirroring.
+  - **Built-in LSPosed Module**: Enable **Bifrost** in LSPosed Manager with scope **`System Framework` (`android`)** and reboot.
+- **Non-Root Fallback Mode**: Background Desktop->Android clipboard writes work natively; Android->Desktop syncs via window focus, the **Push to Bifrost** Quick Settings Tile, Foreground Notification action, **Share -> Bifrost**, and automatic **HyperOS Screenshot Auto-Sync** (`MediaStore` observer).
+- **Optional Permissions (`Setup` tab)**: Grant **Notification Access** (notification mirroring, quick-reply, media & call sync), **Unrestricted Battery**, **Accessibility Service** (non-root Screen Mirror remote touch), and **Camera** (QR scanner & Remote Camera).

@@ -239,35 +239,39 @@ class BifrostIncomingTransferManager(
 
     private fun publishToDownloadsBifrost(state: ActiveTransfer): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, state.sanitizedName)
-                put(MediaStore.Downloads.MIME_TYPE, state.mimeType)
-                put(
-                    MediaStore.Downloads.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DOWNLOADS}/Bifrost",
-                )
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                try {
-                    resolver.openOutputStream(uri)?.use { dst ->
-                        FileInputStream(state.partFile).use { src ->
-                            src.copyTo(dst, bufferSize = BifrostConstants.DEFAULT_CHUNK_SIZE)
-                        }
-                    } ?: throw IllegalStateException("Unable to open MediaStore output stream")
-
-                    val doneValues = ContentValues().apply {
-                        put(MediaStore.Downloads.IS_PENDING, 0)
-                    }
-                    resolver.update(uri, doneValues, null, null)
-                    state.partFile.delete()
-                    return "Downloads/Bifrost/${state.sanitizedName}"
-                } catch (t: Throwable) {
-                    runCatching { resolver.delete(uri, null, null) }
-                    throw t
+            try {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, state.sanitizedName)
+                    put(MediaStore.Downloads.MIME_TYPE, state.mimeType)
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_DOWNLOADS}/Bifrost",
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
                 }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    try {
+                        resolver.openOutputStream(uri)?.use { dst ->
+                            FileInputStream(state.partFile).use { src ->
+                                src.copyTo(dst, bufferSize = BifrostConstants.DEFAULT_CHUNK_SIZE)
+                            }
+                        } ?: throw IllegalStateException("Unable to open MediaStore output stream")
+
+                        val doneValues = ContentValues().apply {
+                            put(MediaStore.Downloads.IS_PENDING, 0)
+                        }
+                        resolver.update(uri, doneValues, null, null)
+                        state.partFile.delete()
+                        return "Downloads/Bifrost/${state.sanitizedName}"
+                    } catch (t: Throwable) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw t
+                    }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.w("BifrostTransfer", "MediaStore Downloads publish failed, using app Downloads dir: ${t.message}")
             }
         }
 
