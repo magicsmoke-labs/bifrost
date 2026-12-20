@@ -82,18 +82,18 @@ class BifrostCryptoTest {
         assertEquals(frameKind, openedKind)
         assertArrayEquals(frameBody, openedBody)
 
-        // Emit deterministic vector hex values for Rust <-> Kotlin cross-verification
-        println("BIFROST_VECTOR_PSK=${BifrostCrypto.toHexLower(psk)}")
-        println("BIFROST_VECTOR_CLIENT_PUB=${BifrostCrypto.toHexLower(clientPub)}")
-        println("BIFROST_VECTOR_SERVER_PUB=${BifrostCrypto.toHexLower(serverPub)}")
-        println("BIFROST_VECTOR_ECDH_SHARED=${BifrostCrypto.toHexLower(ecdhClient)}")
-        println("BIFROST_VECTOR_C2S_KEY=${BifrostCrypto.toHexLower(keys.c2sKey)}")
-        println("BIFROST_VECTOR_S2C_KEY=${BifrostCrypto.toHexLower(keys.s2cKey)}")
-        println("BIFROST_VECTOR_AUTH_KEY=${BifrostCrypto.toHexLower(keys.authKey)}")
-        println("BIFROST_VECTOR_TRANSCRIPT=${BifrostCrypto.toHexLower(transcript)}")
-        println("BIFROST_VECTOR_SERVER_TAG=${BifrostCrypto.toHexLower(serverTag)}")
-        println("BIFROST_VECTOR_CLIENT_TAG=${BifrostCrypto.toHexLower(clientTag)}")
-        println("BIFROST_VECTOR_SEQ0_FRAME=${BifrostCrypto.toHexLower(seq0WireFrame)}")
+        // Verify exact Section 7.1 deterministic cross-language vector from docs/PROTOCOL.md
+        assertEquals("1fc060babb16549c49de641b92964b553d6492445d4b913d34e9ce2eeb16fbcd", BifrostCrypto.toHexLower(psk))
+        assertEquals("7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13", BifrostCrypto.toHexLower(clientPub))
+        assertEquals("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20", BifrostCrypto.toHexLower(serverPub))
+        assertEquals("9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056", BifrostCrypto.toHexLower(ecdhClient))
+        assertEquals("f966f6dd2ee4187f12be815d61f30577776d90a12af94a7e52a58a3fc76bae7c", BifrostCrypto.toHexLower(keys.c2sKey))
+        assertEquals("571ea0db3def3e1c0579d32dcfbbed06ceb018df4aae490a3679624c9b5baf52", BifrostCrypto.toHexLower(keys.s2cKey))
+        assertEquals("612fb95990a7c77108c8d688a6c9fd4daf1dd5e5c14c58fe6f9ea3f8b87724ad", BifrostCrypto.toHexLower(keys.authKey))
+        assertEquals("f8c45e37b966c274beb4bfbbec98018f877ee0b947644264cd95a87b76808fdc", BifrostCrypto.toHexLower(transcript))
+        assertEquals("eeb9dc99f83a9952b58e43c165056f0ed19e7b045f1d2d8309950fcda0e2f7c2", BifrostCrypto.toHexLower(serverTag))
+        assertEquals("1597382b146312137c860dc7f65f805c728a55c61b2db21a9a485cbc564effc1", BifrostCrypto.toHexLower(clientTag))
+        assertEquals("0000000000000000267edbd527333383061cb2eb8aca8a54180191bfe0f632d672598b0d", BifrostCrypto.toHexLower(seq0WireFrame))
     }
 
     @Test
@@ -157,6 +157,24 @@ class BifrostCryptoTest {
         // Original f2 still succeeds because failed attempts did not advance expectedRxSeq
         assertEquals("msg-2", server.openFrame(f2).second.toString(Charsets.UTF_8))
         assertEquals("msg-3", server.openFrame(f3).second.toString(Charsets.UTF_8))
+
+        // v2 video frame kinds 0x03 (screen) and 0x04 (camera) must seal & open cleanly
+        val screenWire = client.sealFrame(BifrostConstants.FRAME_KIND_SCREEN_FRAME, byteArrayOf(0xFF.toByte(), 0xD8.toByte()))
+        val cameraWire = client.sealFrame(BifrostConstants.FRAME_KIND_CAMERA_FRAME, byteArrayOf(0xFF.toByte(), 0xD9.toByte()))
+        val (k3, b3) = server.openFrame(screenWire)
+        val (k4, b4) = server.openFrame(cameraWire)
+        assertEquals(BifrostConstants.FRAME_KIND_SCREEN_FRAME, k3)
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte()), b3)
+        assertEquals(BifrostConstants.FRAME_KIND_CAMERA_FRAME, k4)
+        assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xD9.toByte()), b4)
+
+        // Unknown frame kind must be rejected
+        try {
+            client.sealFrame(0x05, byteArrayOf(1))
+            fail("Expected rejection for unknown frame kind 0x05")
+        } catch (_: BifrostCryptoException) {
+            // Expected
+        }
     }
 
     @Test

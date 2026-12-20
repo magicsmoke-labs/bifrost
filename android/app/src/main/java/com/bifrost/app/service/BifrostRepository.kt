@@ -8,11 +8,13 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.bifrost.app.BuildConfig
 import com.bifrost.app.clipboard.ClipboardController
 import com.bifrost.app.clipboard.RootClipboardBridge
 import com.bifrost.app.clipboard.xposed.LsposedStatus
 import com.bifrost.app.crypto.BifrostCrypto
 import com.bifrost.app.protocol.BifrostConstants
+import com.bifrost.app.protocol.TransportKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,6 +24,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -56,6 +60,8 @@ data class PeerInfo(
     val screenOn: Boolean = true,
     val clipboardMode: String = "",
     val syncPaused: Boolean = false,
+    val transportKind: TransportKind? = null,
+    val rttMs: Int? = null,
 )
 
 data class TransferProgressState(
@@ -75,6 +81,13 @@ data class TransferProgressState(
         }
 }
 
+data class ReceivedFileRecord(
+    val fileName: String,
+    val path: String,
+    val sizeBytes: Long,
+    val sha256: String,
+)
+
 data class ClipboardModeStatus(
     val activeMode: String = ClipboardController.MODE_STANDARD_FALLBACK,
     val rootAvailable: Boolean = false,
@@ -92,6 +105,7 @@ data class BifrostSettings(
     val endpoints: List<String> = listOf("ws://192.168.1.10:${BifrostConstants.DEFAULT_PORT}${BifrostConstants.WS_PATH}"),
     val pairingKey: String = "",
     val clipboardModePref: ClipboardModePreference = ClipboardModePreference.AUTO,
+    val screenshotAutoSync: Boolean = true,
     val serviceEnabled: Boolean = false,
 )
 
@@ -101,12 +115,16 @@ object BifrostRepository {
     private val KEY_ENDPOINTS = stringPreferencesKey("endpoints_json")
     private val KEY_PAIRING_KEY = stringPreferencesKey("pairing_key")
     private val KEY_CLIPBOARD_MODE = stringPreferencesKey("clipboard_mode_pref")
+    private val KEY_SCREENSHOT_AUTO_SYNC = booleanPreferencesKey("screenshot_auto_sync")
     private val KEY_SERVICE_ENABLED = booleanPreferencesKey("service_enabled")
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var initialized = false
+
+    @Volatile
+    private var appContextRef: Context? = null
 
     private val _settings = MutableStateFlow(BifrostSettings())
     val settings: StateFlow<BifrostSettings> = _settings.asStateFlow()
@@ -132,11 +150,43 @@ object BifrostRepository {
     private val _activityLog = MutableStateFlow<List<ActivityLogEntry>>(emptyList())
     val activityLog: StateFlow<List<ActivityLogEntry>> = _activityLog.asStateFlow()
 
+    private val _ringActive = MutableStateFlow(false)
+    val ringActive: StateFlow<Boolean> = _ringActive.asStateFlow()
+
+    private val _lastOpenedUrl = MutableStateFlow<String?>(null)
+    val lastOpenedUrl: StateFlow<String?> = _lastOpenedUrl.asStateFlow()
+
+    // E2E / Telemetry state fields (also persisted to files/e2e_state.json in BuildConfig.DEBUG)
+    @Volatile
+    var reconnectCount: Int = 0
+        private set
+
+    @Volatile
+    var lastReceivedClipboardSha256: String? = null
+        private set
+
+    @Volatile
+    var lastReceivedClipboardMime: String? = null
+        private set
+
+    @Volatile
+    var lastReceivedClipboardText: String? = null
+        private set
+
+    @Volatile
+    var lastSentFileSha256: String? = null
+        private set
+
+    private val receivedFilesLock = Any()
+    private val receivedFilesList = ArrayList<ReceivedFileRecord>()
+
     private val peerMap = LinkedHashMap<String, PeerInfo>()
     private val peerLock = Any()
+    private val e2eWriteLock = Any()
 
     fun init(context: Context) {
         val appContext = context.applicationContext
+        appContextRef = appContext
         if (initialized) return
         synchronized(this) {
             if (initialized) return
@@ -150,6 +200,7 @@ object BifrostRepository {
 
     suspend fun loadSettings(context: Context): BifrostSettings {
         val appContext = context.applicationContext
+        appContextRef = appContext
         val prefs = appContext.bifrostDataStore.data.first()
 
         var deviceId = prefs[KEY_DEVICE_ID].orEmpty()
@@ -163,6 +214,7 @@ object BifrostRepository {
         val endpoints = parseEndpointsJson(prefs[KEY_ENDPOINTS])
         val pairingKey = prefs[KEY_PAIRING_KEY].orEmpty()
         val modePref = ClipboardModePreference.fromId(prefs[KEY_CLIPBOARD_MODE])
+        val screenshotAutoSync = prefs[KEY_SCREENSHOT_AUTO_SYNC] ?: true
         val enabled = prefs[KEY_SERVICE_ENABLED] ?: false
 
         val loaded = BifrostSettings(
@@ -171,6 +223,7 @@ object BifrostRepository {
             endpoints = endpoints,
             pairingKey = pairingKey,
             clipboardModePref = modePref,
+            screenshotAutoSync = screenshotAutoSync,
             serviceEnabled = enabled,
         )
         _settings.value = loaded
@@ -182,19 +235,26 @@ object BifrostRepository {
         deviceName: String,
         endpoints: List<String>,
         pairingKey: String,
+        explicitDeviceId: String? = null,
     ) {
         val appContext = context.applicationContext
+        appContextRef = appContext
         val cleanEndpoints = endpoints.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         val cleanName = deviceName.trim().ifBlank { Build.MODEL ?: "Android Device" }
         val cleanKey = pairingKey.trim()
+        val cleanId = explicitDeviceId?.trim()?.takeIf { it.isNotBlank() }
 
         appContext.bifrostDataStore.edit { prefs ->
+            if (cleanId != null) {
+                prefs[KEY_DEVICE_ID] = cleanId
+            }
             prefs[KEY_DEVICE_NAME] = cleanName
             prefs[KEY_ENDPOINTS] = serializeEndpointsJson(cleanEndpoints)
             prefs[KEY_PAIRING_KEY] = cleanKey
         }
 
         _settings.value = _settings.value.copy(
+            deviceId = cleanId ?: _settings.value.deviceId,
             deviceName = cleanName,
             endpoints = cleanEndpoints,
             pairingKey = cleanKey,
@@ -207,6 +267,13 @@ object BifrostRepository {
         appContext.bifrostDataStore.edit { it[KEY_CLIPBOARD_MODE] = pref.id }
         _settings.value = _settings.value.copy(clipboardModePref = pref)
         addLog("Clipboard mode preference set to ${pref.label}")
+    }
+
+    suspend fun saveScreenshotAutoSync(context: Context, enabled: Boolean) {
+        val appContext = context.applicationContext
+        appContext.bifrostDataStore.edit { it[KEY_SCREENSHOT_AUTO_SYNC] = enabled }
+        _settings.value = _settings.value.copy(screenshotAutoSync = enabled)
+        addLog("Screenshot auto-sync ${if (enabled) "enabled" else "disabled"}")
     }
 
     suspend fun setServiceEnabledPersisted(context: Context, enabled: Boolean) {
@@ -232,13 +299,23 @@ object BifrostRepository {
             _connectionState.value = ConnectionState.Disconnected
             clearPeers()
         }
+        flushDebugE2eStateIfDebug()
     }
 
-    fun updateConnectionState(state: ConnectionState) {
+    fun updateConnectionState(state: ConnectionState, reconnects: Int? = null) {
+        if (reconnects != null) {
+            reconnectCount = reconnects
+        }
         _connectionState.value = state
         if (state is ConnectionState.Disconnected || state is ConnectionState.WaitingForNetwork) {
             clearPeers()
         }
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun updateReconnectCount(count: Int) {
+        reconnectCount = count
+        flushDebugE2eStateIfDebug()
     }
 
     fun updateSyncPaused(paused: Boolean) {
@@ -249,11 +326,58 @@ object BifrostRepository {
         _clipboardModeStatus.value = status
     }
 
+    fun updateRingActive(active: Boolean) {
+        _ringActive.value = active
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun recordOpenedUrl(url: String) {
+        _lastOpenedUrl.value = url
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun recordReceivedClipboard(sha256: String, mime: String, text: String?) {
+        lastReceivedClipboardSha256 = sha256
+        lastReceivedClipboardMime = mime
+        lastReceivedClipboardText = text
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun recordSentFileSha256(sha256: String) {
+        lastSentFileSha256 = sha256
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun recordReceivedFile(record: ReceivedFileRecord) {
+        synchronized(receivedFilesLock) {
+            receivedFilesList.add(record)
+            while (receivedFilesList.size > 32) {
+                receivedFilesList.removeAt(0)
+            }
+        }
+        flushDebugE2eStateIfDebug()
+    }
+
     fun upsertPeer(peer: PeerInfo) {
         synchronized(peerLock) {
             peerMap[peer.deviceId] = peer
             _peers.value = peerMap.values.toList()
         }
+        flushDebugE2eStateIfDebug()
+    }
+
+    fun updatePeerRtt(deviceId: String, rttMs: Int, transportKind: TransportKind?) {
+        synchronized(peerLock) {
+            val existing = peerMap[deviceId]
+            if (existing != null) {
+                peerMap[deviceId] = existing.copy(
+                    rttMs = rttMs,
+                    transportKind = transportKind ?: existing.transportKind,
+                )
+                _peers.value = peerMap.values.toList()
+            }
+        }
+        flushDebugE2eStateIfDebug()
     }
 
     fun removePeer(deviceId: String) {
@@ -262,6 +386,7 @@ object BifrostRepository {
                 _peers.value = peerMap.values.toList()
             }
         }
+        flushDebugE2eStateIfDebug()
     }
 
     fun clearPeers() {
@@ -274,7 +399,6 @@ object BifrostRepository {
     fun upsertTransfer(state: TransferProgressState) {
         val updated = LinkedHashMap(_activeTransfers.value)
         updated[state.transferId] = state
-        // Keep only the 6 most recent transfers in UI state
         while (updated.size > 6) {
             val oldest = updated.keys.firstOrNull() ?: break
             updated.remove(oldest)
@@ -287,6 +411,75 @@ object BifrostRepository {
         val entry = ActivityLogEntry(timestamp = fmt.format(Date()), message = message)
         val next = (_activityLog.value + entry).takeLast(50)
         _activityLog.value = next
+    }
+
+    fun dumpE2eStateToFile(context: Context): File {
+        appContextRef = context.applicationContext
+        val outFile = File(context.applicationContext.filesDir, "e2e_state.json")
+        val json = buildE2eStateJson()
+        synchronized(e2eWriteLock) {
+            val tmp = File(context.applicationContext.filesDir, "e2e_state.json.tmp")
+            tmp.writeText(json.toString(2), Charsets.UTF_8)
+            if (!tmp.renameTo(outFile)) {
+                outFile.writeText(json.toString(2), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+        return outFile
+    }
+
+    fun flushDebugE2eStateIfDebug() {
+        if (!BuildConfig.DEBUG) return
+        val ctx = appContextRef ?: return
+        runCatching { dumpE2eStateToFile(ctx) }
+    }
+
+    private fun buildE2eStateJson(): JSONObject {
+        val st = _connectionState.value
+        val connStateStr = when (st) {
+            is ConnectionState.Connected -> "connected"
+            is ConnectionState.Connecting -> "connecting"
+            is ConnectionState.WaitingForNetwork -> "waiting_for_network"
+            ConnectionState.Disconnected -> "disconnected"
+        }
+
+        val peersArr = JSONArray()
+        val peersSnapshot = synchronized(peerLock) { peerMap.values.toList() }
+        for (p in peersSnapshot) {
+            peersArr.put(
+                JSONObject()
+                    .put("device_id", p.deviceId)
+                    .put("device_name", p.deviceName)
+                    .put("platform", p.platform)
+                    .put("transport_kind", p.transportKind?.wireName ?: JSONObject.NULL)
+                    .put("rtt_ms", p.rttMs ?: JSONObject.NULL)
+            )
+        }
+
+        val filesArr = JSONArray()
+        val filesSnapshot = synchronized(receivedFilesLock) { receivedFilesList.toList() }
+        for (f in filesSnapshot) {
+            filesArr.put(
+                JSONObject()
+                    .put("file_name", f.fileName)
+                    .put("path", f.path)
+                    .put("size_bytes", f.sizeBytes)
+                    .put("sha256", f.sha256)
+            )
+        }
+
+        return JSONObject()
+            .put("device_id", _settings.value.deviceId)
+            .put("connection_state", connStateStr)
+            .put("reconnect_count", reconnectCount)
+            .put("connected_peers", peersArr)
+            .put("last_received_clipboard_sha256", lastReceivedClipboardSha256 ?: JSONObject.NULL)
+            .put("last_received_clipboard_mime", lastReceivedClipboardMime ?: JSONObject.NULL)
+            .put("last_received_clipboard_text", lastReceivedClipboardText ?: JSONObject.NULL)
+            .put("last_sent_file_sha256", lastSentFileSha256 ?: JSONObject.NULL)
+            .put("received_files", filesArr)
+            .put("ring_active", _ringActive.value)
+            .put("last_opened_url", _lastOpenedUrl.value ?: JSONObject.NULL)
     }
 
     private fun parseEndpointsJson(raw: String?): List<String> {

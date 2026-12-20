@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.bifrost.app.media.BifrostInputAccessibilityService
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ClipboardModePreference
@@ -167,6 +169,38 @@ fun SetupTab(
                         }
                     }
                 }
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "HyperOS / Screenshot Auto-Sync",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Automatically push new Screenshots/ images to paired desktops (up to 16 MiB).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.screenshotAutoSync,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                BifrostRepository.saveScreenshotAutoSync(context, enabled)
+                                BifrostForegroundService.reloadScreenshotObserver(context)
+                            }
+                        },
+                    )
+                }
             }
         }
 
@@ -224,6 +258,21 @@ fun SetupTab(
                     granted = postNotifGranted,
                     actionLabel = "Grant Permission",
                     onClick = onRequestNotificationPermission,
+                )
+
+                HorizontalDivider()
+
+                PermissionActionRow(
+                    title = "Remote Input Accessibility Service",
+                    subtitle = "Optional non-root touch/scroll/nav control during Screen Mirroring",
+                    granted = BifrostInputAccessibilityService.isConnected(),
+                    actionLabel = "Open Accessibility Settings",
+                    onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    },
                 )
             }
         }

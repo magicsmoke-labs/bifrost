@@ -70,6 +70,7 @@ fun MeshTab(
     val clipStatus by BifrostRepository.clipboardModeStatus.collectAsState()
     val settings by BifrostRepository.settings.collectAsState()
     val logs by BifrostRepository.activityLog.collectAsState()
+    val ringActive by BifrostRepository.ringActive.collectAsState()
 
     var selectedTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     if (selectedTargetId != null && peers.none { it.deviceId == selectedTargetId }) {
@@ -83,6 +84,35 @@ fun MeshTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { Spacer(modifier = Modifier.height(4.dp)) }
+
+        if (ringActive) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Find My Device is ringing!",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Button(onClick = { BifrostForegroundService.stopRinging(context) }) {
+                            Text("Stop")
+                        }
+                    }
+                }
+            }
+        }
 
         // Service & Connection Control Card
         item {
@@ -358,9 +388,17 @@ private fun PeerCard(peer: PeerInfo) {
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
+                val transportBadge = peer.transportKind?.wireName?.uppercase()
+                val rttBadge = peer.rttMs?.let { "${it}ms" }
+                val metaParts = buildList {
+                    add(peer.platform)
+                    if (transportBadge != null) add(transportBadge)
+                    if (rttBadge != null) add(rttBadge)
+                    add(peer.clipboardMode.ifBlank { "ready" })
+                    if (peer.syncPaused) add("Paused")
+                }
                 Text(
-                    text = "${peer.platform} • ${peer.clipboardMode.ifBlank { "ready" }}" +
-                        if (peer.syncPaused) " • Paused" else "",
+                    text = metaParts.joinToString(" • "),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

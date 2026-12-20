@@ -52,15 +52,26 @@ class ClipboardTrackerTest {
     }
 
     @Test
-    fun enforcesEightMibLimitForLocalAndRemotePayloads() {
+    fun enforcesSixteenMibDefaultLimitAndCachesCurrentPayload() {
         val tracker = ClipboardTracker("dev-android")
-        val oversized = ByteArray(BifrostConstants.MAX_CLIPBOARD_BYTES + 1) { 0x41 }
+        assertEquals(BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES, tracker.maxBytes())
 
-        // Local oversized payload is ignored
+        // 10 MiB payload is now allowed under v2 16 MiB default cap
+        val tenMib = ByteArray(10 * 1024 * 1024) { 0x42 }
+        val emitted = tracker.onLocalChange(ClipboardMime.PLAIN_TEXT, tenMib)
+        assertNotNull(emitted)
+        assertEquals(1L, emitted!!.first)
+        assertNotNull(tracker.currentPayload())
+        assertEquals(tenMib.size, tracker.currentPayload()!!.bytes.size)
+        val recon = tracker.buildCurrentClipboardUpdate()
+        assertNotNull(recon)
+        assertEquals(emitted.second.sha256, recon!!.second.sha256)
+
+        // > 16 MiB payload is ignored locally and rejected remotely
+        val oversized = ByteArray(BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES + 1) { 0x41 }
         assertNull(tracker.onLocalChange(ClipboardMime.PLAIN_TEXT, oversized))
-        assertEquals(0L, tracker.currentLamport())
+        assertEquals(1L, tracker.currentLamport())
 
-        // Remote oversized payload is rejected
         val badPayload = PacketPayload.ClipboardUpdate(
             mimeType = "text/plain",
             sha256 = BifrostCrypto.sha256Hex(oversized),
@@ -68,8 +79,8 @@ class ClipboardTrackerTest {
             dataB64 = Base64.getEncoder().encodeToString(oversized),
         )
         try {
-            tracker.onRemoteUpdate("dev-linux", 1L, badPayload)
-            fail("Expected ClipboardValidationException for > 8 MiB payload")
+            tracker.onRemoteUpdate("dev-linux", 2L, badPayload)
+            fail("Expected ClipboardValidationException for > 16 MiB payload")
         } catch (_: ClipboardValidationException) {
             // Expected
         }

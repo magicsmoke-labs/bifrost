@@ -263,7 +263,7 @@ object PrivilegedClipboardMain {
                     val path = uri.path
                     if (path != null) {
                         val f = File(path)
-                        if (f.isFile && f.length() in 1..BifrostConstants.MAX_CLIPBOARD_BYTES) {
+                        if (f.isFile && f.length() in 1..BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES) {
                             val bytes = f.readBytes()
                             emitJson(
                                 JSONObject()
@@ -290,7 +290,7 @@ object PrivilegedClipboardMain {
         val text = item.text?.toString()
         if (!text.isNullOrEmpty()) {
             val bytes = text.toByteArray(Charsets.UTF_8)
-            if (bytes.size <= BifrostConstants.MAX_CLIPBOARD_BYTES) {
+            if (bytes.size <= BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES) {
                 emitJson(
                     JSONObject()
                         .put("token", sessionToken)

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -61,6 +62,7 @@ fun PairingTab() {
     var pairingKey by remember { mutableStateOf(settings.pairingKey) }
     var newEndpoint by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     val endpoints = remember { mutableStateListOf<String>() }
 
     LaunchedEffect(settings.deviceId) {
@@ -70,6 +72,32 @@ fun PairingTab() {
         endpoints.addAll(settings.endpoints)
     }
 
+    if (showQrScanner) {
+        QrScannerDialog(
+            onDismiss = { showQrScanner = false },
+            onPayloadScanned = { qr ->
+                showQrScanner = false
+                pairingKey = qr.psk
+                endpoints.clear()
+                endpoints.addAll(qr.urls.distinct())
+                scope.launch {
+                    BifrostRepository.savePairingSettings(
+                        context = context,
+                        deviceName = deviceName,
+                        endpoints = endpoints.toList(),
+                        pairingKey = pairingKey,
+                    )
+                    BifrostForegroundService.reconnect(context)
+                    Toast.makeText(
+                        context,
+                        "Paired with ${qr.name} (${qr.urls.size} endpoint(s))",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -77,6 +105,19 @@ fun PairingTab() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        Button(
+            onClick = { showQrScanner = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.QrCodeScanner,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Scan Desktop QR")
+        }
+
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(

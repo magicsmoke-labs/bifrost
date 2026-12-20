@@ -1,5 +1,6 @@
 package com.bifrost.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,7 +9,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -23,25 +28,39 @@ import com.bifrost.app.MainActivity
 import com.bifrost.app.R
 import com.bifrost.app.clipboard.ClipboardCaptureActivity
 import com.bifrost.app.clipboard.ClipboardController
+import com.bifrost.app.clipboard.ClipboardMime
 import com.bifrost.app.clipboard.ClipboardTracker
+import com.bifrost.app.clipboard.ScreenshotObserver
 import com.bifrost.app.crypto.BifrostCrypto
+import com.bifrost.app.media.RemoteCameraController
+import com.bifrost.app.media.RemoteInputInjector
+import com.bifrost.app.media.ScreenCapturePermissionActivity
+import com.bifrost.app.media.ScreenMirrorStreamer
 import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.protocol.FileChunkFrame
 import com.bifrost.app.protocol.PacketEnvelope
 import com.bifrost.app.protocol.PacketPayload
+import com.bifrost.app.protocol.TransportKind
+import com.bifrost.app.protocol.VideoStreamFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * Single persistent foreground service (`connectedDevice|dataSync`) managing:
- * - Encrypted WebSocket mesh connection
- * - Screen-state gated battery telemetry (unregisters ACTION_BATTERY_CHANGED when screen OFF!)
- * - Dual-mode Android 14/15+ clipboard sync
+ * Single persistent foreground service managing Bifrost v2:
+ * - Encrypted WebSocket mesh with LAN-first dual-path racing & fast failover
+ * - Screen-state gated battery telemetry (zero Doze wakeups when screen OFF)
+ * - Dual-mode Android 14/15/16 clipboard sync (16 MiB cap) + HyperOS ScreenshotObserver
  * - Streaming 64 KiB file drops (sender & receiver)
- * - Bi-directional notification forwarding
+ * - Bi-directional notification forwarding + inline quick-reply + media & call sync
+ * - Screen mirroring (`0x03`), remote input injection, remote camera (`0x04`), Find My Device, URL handoff
+ * - Android 14/15/16 safe dynamic foreground service type upgrades (`mediaProjection`, `camera`)
  */
 class BifrostForegroundService : LifecycleService() {
     companion object {
@@ -56,10 +75,19 @@ class BifrostForegroundService : LifecycleService() {
         const val ACTION_RECONNECT = "com.bifrost.app.action.RECONNECT"
         const val ACTION_TOGGLE_PAUSE = "com.bifrost.app.action.TOGGLE_PAUSE"
         const val ACTION_RELOAD_CLIPBOARD_MODE = "com.bifrost.app.action.RELOAD_CLIPBOARD_MODE"
+        const val ACTION_RELOAD_SCREENSHOT_OBSERVER = "com.bifrost.app.action.RELOAD_SCREENSHOT_OBSERVER"
         const val ACTION_PUSH_TEXT = "com.bifrost.app.action.PUSH_TEXT"
+        const val ACTION_PUSH_PNG = "com.bifrost.app.action.PUSH_PNG"
         const val ACTION_SEND_FILE = "com.bifrost.app.action.SEND_FILE"
+        const val ACTION_STOP_RING = "com.bifrost.app.action.STOP_RING"
+        const val ACTION_DEBUG_DROP_CONNECTION = "com.bifrost.app.action.DEBUG_DROP_CONNECTION"
+        const val ACTION_DEBUG_SEND_LOCAL_FILE = "com.bifrost.app.action.DEBUG_SEND_LOCAL_FILE"
+
         const val EXTRA_TEXT = "extra_text"
+        const val EXTRA_PNG_BYTES = "extra_png_bytes"
         const val EXTRA_FILE_URI = "extra_file_uri"
+        const val EXTRA_LOCAL_FILE_PATH = "extra_local_file_path"
+        const val EXTRA_FILE_NAME = "extra_file_name"
         const val EXTRA_TARGET_DEVICE_ID = "extra_target_device_id"
 
         @Volatile
@@ -98,8 +126,24 @@ class BifrostForegroundService : LifecycleService() {
             }
         }
 
+        fun stopRinging(context: Context) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.stopRingAlert()
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_STOP_RING
+                }
+                context.startService(intent)
+            }
+        }
+
         fun reloadClipboardMode(context: Context) {
             instanceRef?.get()?.reloadClipboardController()
+        }
+
+        fun reloadScreenshotObserver(context: Context) {
+            instanceRef?.get()?.reloadScreenshotAutoSync()
         }
 
         fun captureClipboardNow(context: Context): Boolean {
@@ -119,6 +163,19 @@ class BifrostForegroundService : LifecycleService() {
             }
         }
 
+        fun pushExplicitPng(context: Context, pngBytes: ByteArray) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.clipboardController?.publishExplicitPng(pngBytes)
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_PUSH_PNG
+                    putExtra(EXTRA_PNG_BYTES, pngBytes)
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
         fun sendSharedFile(context: Context, uri: Uri, targetDeviceId: String?) {
             val svc = instanceRef?.get()
             if (svc != null) {
@@ -133,20 +190,95 @@ class BifrostForegroundService : LifecycleService() {
             }
         }
 
+        fun sendLocalFileForDebug(
+            context: Context,
+            filePath: String,
+            fileName: String,
+            targetDeviceId: String?,
+        ) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.launchSendLocalFile(File(filePath), fileName, targetDeviceId)
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_DEBUG_SEND_LOCAL_FILE
+                    putExtra(EXTRA_LOCAL_FILE_PATH, filePath)
+                    putExtra(EXTRA_FILE_NAME, fileName)
+                    putExtra(EXTRA_TARGET_DEVICE_ID, targetDeviceId)
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun dropConnectionForDebug(context: Context) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.wsClient.forceDropConnection()
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_DEBUG_DROP_CONNECTION
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun onMediaProjectionGranted(
+            context: Context,
+            resultCode: Int,
+            data: Intent,
+            sessionId: String,
+            maxWidth: Int,
+            fps: Int,
+            quality: Int,
+        ) {
+            instanceRef?.get()?.startScreenMirrorWithProjection(
+                resultCode = resultCode,
+                data = data,
+                sessionId = sessionId,
+                maxWidth = maxWidth,
+                fps = fps,
+                quality = quality,
+            )
+        }
+
+        fun onMediaProjectionDenied(sessionId: String, reason: String) {
+            instanceRef?.get()?.sendScreenStatus(
+                sessionId = sessionId,
+                active = false,
+                error = reason,
+            )
+        }
+
         fun forwardNotificationPosted(payload: PacketPayload.NotificationPost) {
-            instanceRef?.get()?.sendNotificationPosted(payload)
+            instanceRef?.get()?.sendBroadcastPayload(payload)
         }
 
         fun forwardNotificationDismissed(notifKey: String) {
-            instanceRef?.get()?.sendNotificationDismissed(notifKey)
+            instanceRef?.get()?.sendBroadcastPayload(
+                PacketPayload.NotificationDismiss(notifKey = notifKey)
+            )
+        }
+
+        fun forwardMediaState(payload: PacketPayload.MediaState) {
+            instanceRef?.get()?.sendBroadcastPayload(payload)
+        }
+
+        fun forwardCallState(payload: PacketPayload.CallState) {
+            instanceRef?.get()?.sendBroadcastPayload(payload)
         }
     }
 
     private lateinit var notificationManager: NotificationManager
     private lateinit var wsClient: BifrostWebSocketClient
     private lateinit var transferManager: BifrostIncomingTransferManager
+    private lateinit var ringAlertManager: RingAlertManager
+    private lateinit var screenMirrorStreamer: ScreenMirrorStreamer
+    private lateinit var remoteInputInjector: RemoteInputInjector
+    private lateinit var remoteCameraController: RemoteCameraController
+
     private var clipboardTracker: ClipboardTracker? = null
     private var clipboardController: ClipboardController? = null
+    private var screenshotObserver: ScreenshotObserver? = null
 
     private var screenOn: Boolean = true
     private var batteryPercent: Int? = null
@@ -155,6 +287,15 @@ class BifrostForegroundService : LifecycleService() {
     private var lastReportedCharging: Boolean? = null
     private var batteryReceiverRegistered = false
     private var screenReceiverRegistered = false
+
+    @Volatile
+    private var mediaProjectionFgsActive: Boolean = false
+
+    @Volatile
+    private var cameraFgsActive: Boolean = false
+
+    @Volatile
+    private var connectedServerDeviceId: String? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -210,20 +351,87 @@ class BifrostForegroundService : LifecycleService() {
         screenOn = pm.isInteractive
 
         transferManager = BifrostIncomingTransferManager(applicationContext)
+        ringAlertManager = RingAlertManager(applicationContext)
+
+        screenMirrorStreamer = ScreenMirrorStreamer(
+            context = applicationContext,
+            scope = lifecycleScope,
+            onFrameReady = { frame ->
+                wsClient.sendVideoFrame(BifrostConstants.FRAME_KIND_SCREEN_FRAME, frame)
+            },
+            onStopped = { sessionId, error ->
+                mediaProjectionFgsActive = false
+                refreshForegroundServiceTypes()
+                sendScreenStatus(sessionId, active = false, error = error)
+            },
+        )
+
+        remoteInputInjector = RemoteInputInjector(
+            context = applicationContext,
+            isRootAvailable = { BifrostRepository.clipboardModeStatus.value.rootAvailable },
+        )
+
+        remoteCameraController = RemoteCameraController(
+            context = applicationContext,
+            lifecycleOwner = this,
+            onPreviewFrame = { frame ->
+                wsClient.sendVideoFrame(BifrostConstants.FRAME_KIND_CAMERA_FRAME, frame)
+            },
+            onPhotoCaptured = { file, _ ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    launchSendLocalFile(file, file.name, targetDeviceId = null)
+                    runCatching {
+                        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+                        if (bmp != null) {
+                            try {
+                                val pngBytes = ByteArrayOutputStream().use { baos ->
+                                    bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                                    baos.toByteArray()
+                                }
+                                clipboardController?.publishExplicitPng(pngBytes)
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                }
+            },
+            onStatusChanged = { sessionId, facing, active, error ->
+                if (!active) {
+                    cameraFgsActive = false
+                    refreshForegroundServiceTypes()
+                }
+                sendCameraStatus(sessionId, facing, active, error)
+            },
+        )
 
         wsClient = BifrostWebSocketClient(
             context = applicationContext,
             scope = lifecycleScope,
             callbacks = object : BifrostWebSocketClient.Callbacks {
                 override fun onConnectionStateChanged(state: ConnectionState) {
-                    BifrostRepository.updateConnectionState(state)
+                    BifrostRepository.updateConnectionState(state, wsClient.reconnectCount())
                     updateForegroundNotification()
                 }
 
-                override fun onHandshakeCompleted(endpoint: String, serverDeviceId: String) {
-                    BifrostRepository.addLog("Connected to $serverDeviceId ($endpoint)")
+                override fun onHandshakeCompleted(
+                    endpoint: String,
+                    serverDeviceId: String,
+                    transportKind: TransportKind,
+                ) {
+                    connectedServerDeviceId = serverDeviceId
+                    BifrostRepository.updateReconnectCount(wsClient.reconnectCount())
+                    BifrostRepository.addLog("Connected to $serverDeviceId via ${transportKind.wireName}")
                     sendPresenceUpdate()
                     updateForegroundNotification()
+                }
+
+                override fun onRttMeasured(rttMs: Int) {
+                    val serverId = connectedServerDeviceId
+                    if (serverId != null) {
+                        BifrostRepository.updatePeerRtt(serverId, rttMs, wsClient.currentTransportKind)
+                    }
+                    sendPresenceUpdate()
                 }
 
                 override fun onControlEnvelope(envelope: PacketEnvelope) {
@@ -234,12 +442,20 @@ class BifrostForegroundService : LifecycleService() {
                     handleIncomingChunk(chunk)
                 }
 
+                override fun onVideoFrame(frameKind: Byte, frame: VideoStreamFrame) {
+                    // Android is primarily a video sender; incoming video frames are safely ignored.
+                }
+
                 override fun nextLamportTs(): Long {
                     return clipboardTracker?.tickLamport() ?: 1L
                 }
 
                 override fun localDeviceId(): String {
                     return BifrostRepository.settings.value.deviceId
+                }
+
+                override fun lastClipboardSha256(): String? {
+                    return clipboardTracker?.currentState()?.sha256
                 }
             },
         )
@@ -284,10 +500,19 @@ class BifrostForegroundService : LifecycleService() {
             ACTION_RELOAD_CLIPBOARD_MODE -> {
                 reloadClipboardController()
             }
+            ACTION_RELOAD_SCREENSHOT_OBSERVER -> {
+                reloadScreenshotAutoSync()
+            }
             ACTION_PUSH_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT)
                 if (!text.isNullOrEmpty()) {
                     clipboardController?.publishExplicitText(text)
+                }
+            }
+            ACTION_PUSH_PNG -> {
+                val png = intent.getByteArrayExtra(EXTRA_PNG_BYTES)
+                if (png != null && png.isNotEmpty()) {
+                    clipboardController?.publishExplicitPng(png)
                 }
             }
             ACTION_SEND_FILE -> {
@@ -296,6 +521,20 @@ class BifrostForegroundService : LifecycleService() {
                 if (!uriStr.isNullOrBlank()) {
                     launchSendFile(Uri.parse(uriStr), targetId)
                 }
+            }
+            ACTION_DEBUG_SEND_LOCAL_FILE -> {
+                val path = intent.getStringExtra(EXTRA_LOCAL_FILE_PATH)
+                val name = intent.getStringExtra(EXTRA_FILE_NAME) ?: "debug.bin"
+                val targetId = intent.getStringExtra(EXTRA_TARGET_DEVICE_ID)
+                if (!path.isNullOrBlank()) {
+                    launchSendLocalFile(File(path), name, targetId)
+                }
+            }
+            ACTION_STOP_RING -> {
+                stopRingAlert()
+            }
+            ACTION_DEBUG_DROP_CONNECTION -> {
+                wsClient.forceDropConnection()
             }
         }
         return START_STICKY
@@ -307,6 +546,13 @@ class BifrostForegroundService : LifecycleService() {
         }
         unregisterBatteryReceiver()
         unregisterScreenReceiver()
+        screenshotObserver?.stop()
+        screenshotObserver = null
+        screenMirrorStreamer.stop(notify = false)
+        remoteCameraController.shutdown()
+        remoteInputInjector.close()
+        ringAlertManager.stopRinging()
+        BifrostRepository.updateRingActive(false)
         clipboardController?.stop()
         wsClient.stop()
         transferManager.cancelAll()
@@ -342,11 +588,39 @@ class BifrostForegroundService : LifecycleService() {
             )
         }
         clipboardController?.start(settings.clipboardModePref)
+        applyScreenshotObserverState(settings.screenshotAutoSync)
+    }
+
+    private fun applyScreenshotObserverState(enabled: Boolean) {
+        if (enabled) {
+            if (screenshotObserver == null) {
+                screenshotObserver = ScreenshotObserver(
+                    context = applicationContext,
+                    scope = lifecycleScope,
+                    onScreenshotCaptured = { pngBytes, alias ->
+                        if (!BifrostRepository.syncPaused.value) {
+                            val pushed = clipboardController?.publishExplicitPng(pngBytes, alias) ?: false
+                            if (pushed) {
+                                BifrostRepository.addLog("Auto-synced screenshot (${pngBytes.size} B)")
+                            }
+                        }
+                    },
+                )
+            }
+            screenshotObserver?.start()
+        } else {
+            screenshotObserver?.stop()
+        }
     }
 
     fun reloadClipboardController() {
         val pref = BifrostRepository.settings.value.clipboardModePref
         clipboardController?.start(pref)
+    }
+
+    fun reloadScreenshotAutoSync() {
+        val enabled = BifrostRepository.settings.value.screenshotAutoSync
+        applyScreenshotObserverState(enabled)
     }
 
     fun toggleSyncPaused() {
@@ -355,6 +629,12 @@ class BifrostForegroundService : LifecycleService() {
         BifrostRepository.addLog(if (next) "Sync paused" else "Sync resumed")
         sendPresenceUpdate()
         updateForegroundNotification()
+    }
+
+    private fun stopRingAlert() {
+        ringAlertManager.stopRinging()
+        BifrostRepository.updateRingActive(false)
+        BifrostRepository.addLog("Stopped Find My Device ring")
     }
 
     private fun sendPresenceUpdate() {
@@ -372,13 +652,98 @@ class BifrostForegroundService : LifecycleService() {
             screenOn = screenOn,
             clipboardMode = mode,
             syncPaused = BifrostRepository.syncPaused.value,
+            transportKind = wsClient.currentTransportKind,
+            rttMs = wsClient.currentRttMs,
         )
         val env = PacketEnvelope.newBroadcast(
             originId = s.deviceId,
             lamportTs = clipboardTracker?.tickLamport() ?: 1L,
             payload = payload,
         )
+        wsClient.sendControlEnvelope(env, bufferOnDisconnect = false)
+    }
+
+    private fun sendBroadcastPayload(payload: PacketPayload) {
+        if (BifrostRepository.syncPaused.value) return
+        val env = PacketEnvelope.newBroadcast(
+            originId = BifrostRepository.settings.value.deviceId,
+            lamportTs = clipboardTracker?.tickLamport() ?: 1L,
+            payload = payload,
+        )
         wsClient.sendControlEnvelope(env)
+    }
+
+    private fun sendScreenStatus(sessionId: String, active: Boolean, error: String?) {
+        val env = PacketEnvelope.newBroadcast(
+            originId = BifrostRepository.settings.value.deviceId,
+            lamportTs = clipboardTracker?.tickLamport() ?: 1L,
+            payload = PacketPayload.ScreenControl(
+                sessionId = sessionId,
+                action = "status",
+                active = active,
+                error = error,
+            ),
+        )
+        wsClient.sendControlEnvelope(env, bufferOnDisconnect = false)
+    }
+
+    private fun sendCameraStatus(
+        sessionId: String,
+        facing: String,
+        active: Boolean,
+        error: String?,
+    ) {
+        val env = PacketEnvelope.newBroadcast(
+            originId = BifrostRepository.settings.value.deviceId,
+            lamportTs = clipboardTracker?.tickLamport() ?: 1L,
+            payload = PacketPayload.CameraControl(
+                sessionId = sessionId,
+                action = "status",
+                facing = facing,
+                active = active,
+                error = error,
+            ),
+        )
+        wsClient.sendControlEnvelope(env, bufferOnDisconnect = false)
+    }
+
+    private fun startScreenMirrorWithProjection(
+        resultCode: Int,
+        data: Intent,
+        sessionId: String,
+        maxWidth: Int,
+        fps: Int,
+        quality: Int,
+    ) {
+        try {
+            // Android 14/15/16 requires upgrading startForeground type to MEDIA_PROJECTION
+            // ONLY AFTER Activity.RESULT_OK is obtained, and BEFORE getMediaProjection().
+            mediaProjectionFgsActive = true
+            refreshForegroundServiceTypes()
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpm.getMediaProjection(resultCode, data)
+            if (projection == null) {
+                mediaProjectionFgsActive = false
+                refreshForegroundServiceTypes()
+                sendScreenStatus(sessionId, active = false, error = "getMediaProjection returned null")
+                return
+            }
+            screenMirrorStreamer.startWithMediaProjection(
+                projection = projection,
+                sessionId = sessionId,
+                maxWidth = maxWidth,
+                fps = fps,
+                quality = quality,
+            )
+            sendScreenStatus(sessionId, active = true, error = null)
+            BifrostRepository.addLog("Started screen mirroring")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start MediaProjection mirror: ${t.message}", t)
+            mediaProjectionFgsActive = false
+            refreshForegroundServiceTypes()
+            sendScreenStatus(sessionId, active = false, error = t.message ?: "Screen capture failed")
+        }
     }
 
     private fun handleIncomingEnvelope(envelope: PacketEnvelope) {
@@ -387,6 +752,10 @@ class BifrostForegroundService : LifecycleService() {
         when (val payload = envelope.payload) {
             is PacketPayload.PresenceUpdate -> {
                 if (payload.deviceId != BifrostRepository.settings.value.deviceId) {
+                    val effectiveTransport = payload.transportKind
+                        ?: if (payload.deviceId == connectedServerDeviceId) wsClient.currentTransportKind else null
+                    val effectiveRtt = payload.rttMs
+                        ?: if (payload.deviceId == connectedServerDeviceId) wsClient.currentRttMs else null
                     BifrostRepository.upsertPeer(
                         PeerInfo(
                             deviceId = payload.deviceId,
@@ -398,6 +767,8 @@ class BifrostForegroundService : LifecycleService() {
                             screenOn = payload.screenOn,
                             clipboardMode = payload.clipboardMode,
                             syncPaused = payload.syncPaused,
+                            transportKind = effectiveTransport,
+                            rttMs = effectiveRtt,
                         )
                     )
                     updateForegroundNotification()
@@ -419,6 +790,16 @@ class BifrostForegroundService : LifecycleService() {
                     )
                     if (clipToWrite != null) {
                         clipboardController?.writeRemoteClipboard(clipToWrite)
+                        val textPreview = if (clipToWrite.mime == ClipboardMime.PLAIN_TEXT) {
+                            clipToWrite.bytes.toString(Charsets.UTF_8)
+                        } else {
+                            null
+                        }
+                        BifrostRepository.recordReceivedClipboard(
+                            sha256 = clipToWrite.sha256Hex,
+                            mime = clipToWrite.mime.mimeType,
+                            text = textPreview,
+                        )
                         BifrostRepository.addLog(
                             "Received clipboard from ${envelope.originId} (${payload.mimeType})"
                         )
@@ -459,6 +840,14 @@ class BifrostForegroundService : LifecycleService() {
                                 completed = true,
                             )
                         )
+                        BifrostRepository.recordReceivedFile(
+                            ReceivedFileRecord(
+                                fileName = completed.fileName,
+                                path = completed.displayLocation,
+                                sizeBytes = completed.totalBytes,
+                                sha256 = completed.sha256Hex,
+                            )
+                        )
                         BifrostRepository.addLog("Saved ${completed.fileName} -> ${completed.displayLocation}")
                         sendFileAck(senderId, completed.transferId, true, true, null)
                         showTransferCompleteNotification(completed.fileName, completed.displayLocation)
@@ -491,9 +880,151 @@ class BifrostForegroundService : LifecycleService() {
                 BifrostNotificationListenerService.dismissByKey(payload.notifKey)
                 BifrostRepository.addLog("Dismissed notification on phone")
             }
-            is PacketPayload.Pong, is PacketPayload.Ping, is PacketPayload.NotificationPost -> {
-                // Ping already replied in BifrostWebSocketClient; NotificationPost is Android->Desktop
+            is PacketPayload.NotificationAction -> {
+                val ok = BifrostNotificationListenerService.executeNotificationAction(
+                    notifKey = payload.notifKey,
+                    actionId = payload.actionId,
+                    replyText = payload.replyText,
+                )
+                BifrostRepository.addLog(
+                    if (ok) "Sent quick reply from ${envelope.originId}"
+                    else "Quick reply unavailable for notification"
+                )
             }
+            is PacketPayload.ScreenControl -> {
+                handleScreenControl(payload)
+            }
+            is PacketPayload.InputEvent -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    remoteInputInjector.inject(payload)
+                }
+            }
+            is PacketPayload.CameraControl -> {
+                handleCameraControl(payload)
+            }
+            is PacketPayload.MediaCommand -> {
+                BifrostNotificationListenerService.executeMediaCommand(
+                    command = payload.command,
+                    volumePercent = payload.volumePercent,
+                )
+            }
+            is PacketPayload.CallState -> {
+                BifrostNotificationListenerService.handleRemoteCallAction(
+                    callId = payload.callId,
+                    state = payload.state,
+                )
+            }
+            is PacketPayload.RingDevice -> {
+                if (payload.enable) {
+                    ringAlertManager.startRinging(payload.reason)
+                    BifrostRepository.updateRingActive(true)
+                    BifrostRepository.addLog("Ringing device (${payload.reason})")
+                } else {
+                    stopRingAlert()
+                }
+            }
+            is PacketPayload.OpenUrl -> {
+                handleOpenUrl(payload.url)
+            }
+            is PacketPayload.StateSyncRequest -> {
+                sendPresenceUpdate()
+                val currentClip = clipboardTracker?.buildCurrentClipboardUpdate()
+                if (currentClip != null &&
+                    !BifrostRepository.syncPaused.value &&
+                    currentClip.second.sha256 != payload.lastClipboardSha256
+                ) {
+                    val env = PacketEnvelope.newUnicast(
+                        originId = BifrostRepository.settings.value.deviceId,
+                        targetId = envelope.originId,
+                        lamportTs = currentClip.first,
+                        payload = currentClip.second,
+                    )
+                    wsClient.sendControlEnvelope(env, bufferOnDisconnect = false)
+                }
+            }
+            is PacketPayload.Pong,
+            is PacketPayload.Ping,
+            is PacketPayload.NotificationPost,
+            is PacketPayload.MediaState,
+            -> {
+                // Handled elsewhere or Android->Desktop only
+            }
+        }
+    }
+
+    private fun handleScreenControl(payload: PacketPayload.ScreenControl) {
+        when (payload.action) {
+            "start" -> {
+                if (BifrostRepository.clipboardModeStatus.value.rootAvailable &&
+                    BifrostRepository.settings.value.clipboardModePref == ClipboardModePreference.PRIVILEGED_ROOT
+                ) {
+                    screenMirrorStreamer.startWithRootScreencap(
+                        sessionId = payload.sessionId,
+                        maxWidth = payload.maxWidth,
+                        fps = payload.fps,
+                        quality = payload.quality,
+                    )
+                    sendScreenStatus(payload.sessionId, active = true, error = null)
+                } else {
+                    val intent = ScreenCapturePermissionActivity.createIntent(
+                        context = applicationContext,
+                        sessionId = payload.sessionId,
+                        maxWidth = payload.maxWidth,
+                        fps = payload.fps,
+                        quality = payload.quality,
+                    )
+                    runCatching { startActivity(intent) }.onFailure {
+                        sendScreenStatus(payload.sessionId, active = false, error = it.message)
+                    }
+                }
+            }
+            "configure" -> {
+                screenMirrorStreamer.updateConfig(payload.maxWidth, payload.fps, payload.quality)
+            }
+            "stop" -> {
+                screenMirrorStreamer.stop(notify = true)
+            }
+        }
+    }
+
+    private fun handleCameraControl(payload: PacketPayload.CameraControl) {
+        when (payload.action) {
+            "start_preview" -> {
+                if (!remoteCameraController.hasCameraPermission()) {
+                    sendCameraStatus(payload.sessionId, payload.facing, false, "CAMERA permission not granted")
+                    return
+                }
+                cameraFgsActive = true
+                refreshForegroundServiceTypes()
+                remoteCameraController.startPreview(payload.sessionId, payload.facing, payload.quality)
+            }
+            "switch_camera" -> {
+                remoteCameraController.switchCamera(payload.sessionId, payload.facing)
+            }
+            "capture_photo" -> {
+                remoteCameraController.capturePhoto(payload.sessionId)
+            }
+            "stop_preview" -> {
+                remoteCameraController.stopPreview(notify = true)
+            }
+        }
+    }
+
+    private fun handleOpenUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        if (uri == null || (scheme != "http" && scheme != "https")) {
+            Log.w(TAG, "Rejected unsafe OpenUrl scheme: $trimmed")
+            return
+        }
+        BifrostRepository.recordOpenedUrl(trimmed)
+        BifrostRepository.addLog("Opening URL: $trimmed")
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(viewIntent) }.onFailure {
+            Log.w(TAG, "Unable to launch browser for $trimmed: ${it.message}")
         }
     }
 
@@ -532,6 +1063,39 @@ class BifrostForegroundService : LifecycleService() {
     }
 
     fun launchSendFile(uri: Uri, targetDeviceId: String?) {
+        val (fileName, mimeType) = resolveFileMeta(uri)
+        launchSendStream(
+            fileName = fileName,
+            mimeType = mimeType,
+            targetDeviceId = targetDeviceId,
+            openStream = { contentResolver.openInputStream(uri) },
+        )
+    }
+
+    fun launchSendLocalFile(file: File, fileName: String, targetDeviceId: String?) {
+        val mimeType = if (fileName.endsWith(".jpg", ignoreCase = true) ||
+            fileName.endsWith(".jpeg", ignoreCase = true)
+        ) {
+            "image/jpeg"
+        } else if (fileName.endsWith(".png", ignoreCase = true)) {
+            "image/png"
+        } else {
+            "application/octet-stream"
+        }
+        launchSendStream(
+            fileName = fileName,
+            mimeType = mimeType,
+            targetDeviceId = targetDeviceId,
+            openStream = { if (file.isFile) FileInputStream(file) else null },
+        )
+    }
+
+    private fun launchSendStream(
+        fileName: String,
+        mimeType: String,
+        targetDeviceId: String?,
+        openStream: () -> InputStream?,
+    ) {
         lifecycleScope.launch(Dispatchers.IO) {
             if (!wsClient.isConnected()) {
                 BifrostRepository.addLog("Cannot send file: not connected")
@@ -539,21 +1103,19 @@ class BifrostForegroundService : LifecycleService() {
             }
             val transferUuid = UUID.randomUUID()
             val transferId = transferUuid.toString()
-            val (fileName, mimeType) = resolveFileMeta(uri)
 
             try {
-                // Pass 1: streaming SHA-256 + exact byte count (O(64 KiB) RAM)
                 val fullDigest = MessageDigest.getInstance("SHA-256")
                 val buf = ByteArray(BifrostConstants.DEFAULT_CHUNK_SIZE)
                 var totalBytes = 0L
-                contentResolver.openInputStream(uri)?.use { stream ->
+                openStream()?.use { stream ->
                     while (true) {
                         val read = stream.read(buf)
                         if (read <= 0) break
                         fullDigest.update(buf, 0, read)
                         totalBytes += read.toLong()
                     }
-                } ?: throw IllegalStateException("Unable to read URI: $uri")
+                } ?: throw IllegalStateException("Unable to open stream for $fileName")
 
                 val fileShaHex = BifrostCrypto.toHexLower(fullDigest.digest())
                 val chunkSize = BifrostConstants.DEFAULT_CHUNK_SIZE
@@ -589,7 +1151,7 @@ class BifrostForegroundService : LifecycleService() {
                     )
                 }
 
-                if (!wsClient.sendControlEnvelope(offerEnv)) {
+                if (!wsClient.sendControlEnvelope(offerEnv, bufferOnDisconnect = false)) {
                     throw IllegalStateException("Failed to send file_offer")
                 }
 
@@ -604,11 +1166,10 @@ class BifrostForegroundService : LifecycleService() {
                 )
                 BifrostRepository.addLog("Sending $fileName ($totalBytes B)...")
 
-                // Pass 2: stream 64 KiB binary chunks (0x02)
                 var chunkIndex = 0L
                 var sentBytes = 0L
                 if (totalBytes > 0L) {
-                    contentResolver.openInputStream(uri)?.use { stream ->
+                    openStream()?.use { stream ->
                         while (true) {
                             val read = readFully(stream, buf)
                             if (read <= 0) break
@@ -634,7 +1195,7 @@ class BifrostForegroundService : LifecycleService() {
                                 )
                             )
                         }
-                    } ?: throw IllegalStateException("Unable to re-open URI for streaming")
+                    } ?: throw IllegalStateException("Unable to re-open stream for $fileName")
                 }
 
                 val completePayload = PacketPayload.FileComplete(transferId = transferId)
@@ -652,8 +1213,9 @@ class BifrostForegroundService : LifecycleService() {
                         payload = completePayload,
                     )
                 }
-                wsClient.sendControlEnvelope(completeEnv)
+                wsClient.sendControlEnvelope(completeEnv, bufferOnDisconnect = false)
 
+                BifrostRepository.recordSentFileSha256(fileShaHex)
                 BifrostRepository.upsertTransfer(
                     TransferProgressState(
                         transferId = transferId,
@@ -683,7 +1245,7 @@ class BifrostForegroundService : LifecycleService() {
         }
     }
 
-    private fun readFully(stream: java.io.InputStream, buf: ByteArray): Int {
+    private fun readFully(stream: InputStream, buf: ByteArray): Int {
         var offset = 0
         while (offset < buf.size) {
             val n = stream.read(buf, offset, buf.size - offset)
@@ -705,26 +1267,6 @@ class BifrostForegroundService : LifecycleService() {
         }
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
         return name to mime
-    }
-
-    private fun sendNotificationPosted(payload: PacketPayload.NotificationPost) {
-        if (BifrostRepository.syncPaused.value || !wsClient.isConnected()) return
-        val env = PacketEnvelope.newBroadcast(
-            originId = BifrostRepository.settings.value.deviceId,
-            lamportTs = clipboardTracker?.tickLamport() ?: 1L,
-            payload = payload,
-        )
-        wsClient.sendControlEnvelope(env)
-    }
-
-    private fun sendNotificationDismissed(notifKey: String) {
-        if (BifrostRepository.syncPaused.value || !wsClient.isConnected()) return
-        val env = PacketEnvelope.newBroadcast(
-            originId = BifrostRepository.settings.value.deviceId,
-            lamportTs = clipboardTracker?.tickLamport() ?: 1L,
-            payload = PacketPayload.NotificationDismiss(notifKey = notifKey),
-        )
-        wsClient.sendControlEnvelope(env)
     }
 
     private fun registerScreenReceiver() {
@@ -788,21 +1330,29 @@ class BifrostForegroundService : LifecycleService() {
         notificationManager.createNotificationChannel(transferChannel)
     }
 
+    private fun refreshForegroundServiceTypes() {
+        runCatching {
+            startForegroundWithTypes(buildServiceNotification())
+        }.onFailure {
+            Log.w(TAG, "Failed to update foreground service types: ${it.message}")
+        }
+    }
+
     private fun startForegroundWithTypes(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIF_ID_SERVICE,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_SERVICE,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var typeFlags = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (mediaProjectionFgsActive) {
+                typeFlags = typeFlags or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            if (cameraFgsActive &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                typeFlags = typeFlags or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            startForeground(NOTIF_ID_SERVICE, notification, typeFlags)
         } else {
             startForeground(NOTIF_ID_SERVICE, notification)
         }
@@ -849,7 +1399,7 @@ class BifrostForegroundService : LifecycleService() {
         val peerCount = BifrostRepository.peers.value.size
         val statusText = when (val st = BifrostRepository.connectionState.value) {
             is ConnectionState.Connected -> {
-                val base = "Connected • $peerCount peer(s)"
+                val base = "Connected (${wsClient.currentTransportKind.wireName}) • $peerCount peer(s)"
                 if (paused) "$base (Paused)" else base
             }
             is ConnectionState.Connecting -> "Connecting to ${st.endpoint}..."

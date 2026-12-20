@@ -14,10 +14,14 @@ import com.bifrost.app.protocol.FileChunkFrame
 import com.bifrost.app.protocol.HandshakeMessage
 import com.bifrost.app.protocol.PacketEnvelope
 import com.bifrost.app.protocol.PacketPayload
+import com.bifrost.app.protocol.TransportKind
+import com.bifrost.app.protocol.VideoStreamFrame
+import com.bifrost.app.protocol.classifyEndpointTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -31,17 +35,26 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.SocketFactory
+import kotlin.random.Random
 
 /**
- * Battery-optimized encrypted WebSocket client implementing the Bifrost v1 wire protocol:
- * - Mutual X25519 + PSK + HKDF-SHA256 3-step handshake (10s timeout)
- * - Directional AES-256-GCM binary framing with strict monotonic 64-bit sequence numbers
- * - Multi-endpoint round-robin failover (LAN + Tailscale)
- * - ConnectivityManager.NetworkCallback gating (zero wakeups when offline)
- * - Exponential backoff (2s..120s)
- * - Adaptive encrypted protocol ping/pong (60s screen-on, 120s screen-off)
+ * Bifrost v2 bulletproof encrypted WebSocket client:
+ * - Mutual X25519 + PSK + HKDF-SHA256 3-step handshake (accepts protocol version 1 or 2)
+ * - Directional AES-256-GCM binary framing (`0x01`, `0x02`, `0x03`, `0x04`)
+ * - Dual-path LAN-first endpoint racing (`lan` at 0ms, `tailscale`/`wan` staggered 300ms)
+ * - TCP_NODELAY + SO_KEEPALIVE via custom SocketFactory
+ * - Fast dead-peer detection: 15s screen-on / 60s screen-off Ping with strict 5s Pong timeout
+ * - Fast jittered reconnect backoff: 250ms -> 500ms -> 1s -> 2s -> 5s cap (±20% jitter)
+ * - Bounded 64-envelope outbound replay buffer (30s TTL) + automatic `state_sync_request` on reconnect
+ * - ConnectivityManager.NetworkCallback triggering immediate endpoint re-evaluation on Wi-Fi/5G switch
  */
 class BifrostWebSocketClient(
     private val context: Context,
@@ -50,26 +63,83 @@ class BifrostWebSocketClient(
 ) {
     interface Callbacks {
         fun onConnectionStateChanged(state: ConnectionState)
-        fun onHandshakeCompleted(endpoint: String, serverDeviceId: String)
+        fun onHandshakeCompleted(
+            endpoint: String,
+            serverDeviceId: String,
+            transportKind: TransportKind,
+        )
+        fun onRttMeasured(rttMs: Int)
         fun onControlEnvelope(envelope: PacketEnvelope)
         fun onFileChunk(chunk: FileChunkFrame)
+        fun onVideoFrame(frameKind: Byte, frame: VideoStreamFrame)
         fun nextLamportTs(): Long
         fun localDeviceId(): String
+        fun lastClipboardSha256(): String?
     }
 
     companion object {
         private const val TAG = "BifrostWS"
-        private const val INITIAL_BACKOFF_MS = 2_000L
-        private const val MAX_BACKOFF_MS = 120_000L
-        private const val HEARTBEAT_SCREEN_ON_MS = 60_000L
-        private const val HEARTBEAT_SCREEN_OFF_MS = 120_000L
+        private const val INITIAL_BACKOFF_MS = 250L
+        private const val MAX_BACKOFF_MS = 5_000L
+        private const val HEARTBEAT_SCREEN_ON_MS = 15_000L
+        private const val HEARTBEAT_SCREEN_OFF_MS = 60_000L
+        private const val PONG_TIMEOUT_MS = 5_000L
+        private const val TAILSCALE_STAGGER_MS = 300L
         private const val MAX_SEEN_MSG_IDS = 4_096
         private const val MAX_SEND_QUEUE_BYTES = 4L * 1024L * 1024L
+        private const val MAX_VIDEO_QUEUE_BYTES = 1L * 1024L * 1024L
+        private const val REPLAY_BUFFER_CAPACITY = 64
+        private const val REPLAY_BUFFER_TTL_MS = 30_000L
     }
 
+    private class KeepAliveSocketFactory(
+        private val delegate: SocketFactory = getDefault(),
+    ) : SocketFactory() {
+        private fun configure(s: Socket): Socket = s.apply {
+            runCatching { keepAlive = true }
+            runCatching { tcpNoDelay = true }
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+        override fun createSocket(host: String?, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            host: String?,
+            port: Int,
+            localHost: InetAddress?,
+            localPort: Int,
+        ): Socket = configure(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            configure(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            address: InetAddress?,
+            port: Int,
+            localAddress: InetAddress?,
+            localPort: Int,
+        ): Socket = configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
+    private data class BufferedEnvelope(
+        val envelope: PacketEnvelope,
+        val enqueuedAtMs: Long,
+    )
+
+    private data class ActiveSession(
+        val ws: WebSocket,
+        val cipher: FrameCipher,
+        val endpoint: String,
+        val serverDeviceId: String,
+        val transportKind: TransportKind,
+        val sessionClosed: CompletableDeferred<Boolean>,
+    )
+
     private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Long-lived WebSocket
+        .socketFactory(KeepAliveSocketFactory())
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
@@ -78,28 +148,43 @@ class BifrostWebSocketClient(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private val networkAvailable = MutableStateFlow(checkNetworkNow())
+    private val networkEpoch = AtomicLong(0L)
     private var networkCallbackRegistered = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             networkAvailable.value = true
+            onNetworkChanged("onAvailable")
         }
 
         override fun onLost(network: Network) {
             networkAvailable.value = checkNetworkNow()
+            onNetworkChanged("onLost")
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             networkAvailable.value = checkNetworkNow()
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                currentTransportKind == TransportKind.TAILSCALE &&
+                configuredEndpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
+            ) {
+                // Wi-Fi came back while on Tailscale; re-evaluate to upgrade back to LAN.
+                onNetworkChanged("wifi_upgrade")
+            }
         }
     }
 
     private var connectionLoopJob: Job? = null
     private var heartbeatJob: Job? = null
     private val pingSeq = AtomicLong(0L)
+    private val reconnectCounter = AtomicInteger(0)
+    private val hasConnectedOnce = AtomicInteger(0)
 
     @Volatile
     private var screenOn: Boolean = true
+
+    @Volatile
+    private var configuredEndpoints: List<String> = emptyList()
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -110,8 +195,25 @@ class BifrostWebSocketClient(
     @Volatile
     private var handshakeComplete: Boolean = false
 
+    @Volatile
+    var currentTransportKind: TransportKind = TransportKind.LAN
+        private set
+
+    @Volatile
+    var currentRttMs: Int? = null
+        private set
+
+    @Volatile
+    private var lastRxActivityMs: Long = 0L
+
+    @Volatile
+    private var pendingPongDeferred: CompletableDeferred<Long>? = null
+
     private val seenLock = Any()
     private val seenMsgIds = LinkedHashSet<String>()
+
+    private val replayLock = Any()
+    private val replayBuffer = ArrayDeque<BufferedEnvelope>(REPLAY_BUFFER_CAPACITY)
 
     fun setScreenOn(isOn: Boolean) {
         screenOn = isOn
@@ -119,16 +221,30 @@ class BifrostWebSocketClient(
 
     fun isConnected(): Boolean = handshakeComplete && activeWebSocket != null && activeCipher != null
 
+    fun reconnectCount(): Int = reconnectCounter.get()
+
+    fun forceDropConnection() {
+        val ws = activeWebSocket
+        if (ws != null) {
+            Log.i(TAG, "Forcing active WebSocket drop")
+            runCatching { ws.cancel() }
+        }
+    }
+
     fun start(endpoints: List<String>, pairingKey: String) {
         stop()
-        if (endpoints.isEmpty() || pairingKey.isBlank()) {
+        val ordered = orderEndpointsLanFirst(endpoints)
+        configuredEndpoints = ordered
+        if (ordered.isEmpty() || pairingKey.isBlank()) {
             callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
             return
         }
 
+        hasConnectedOnce.set(0)
+        reconnectCounter.set(0)
         registerNetworkCallback()
+
         connectionLoopJob = scope.launch(Dispatchers.IO) {
-            var endpointIdx = 0
             var backoffMs = INITIAL_BACKOFF_MS
 
             while (isActive) {
@@ -138,22 +254,34 @@ class BifrostWebSocketClient(
                     backoffMs = INITIAL_BACKOFF_MS
                 }
 
-                val endpoint = endpoints[endpointIdx % endpoints.size]
-                endpointIdx++
-
+                val epochBefore = networkEpoch.get()
                 val sessionStartMs = System.currentTimeMillis()
-                val handshakeSucceeded = runSingleSession(endpoint, pairingKey)
+                val session = raceAndConnect(ordered, pairingKey)
 
-                val sessionDurationMs = System.currentTimeMillis() - sessionStartMs
-                backoffMs = if (handshakeSucceeded && sessionDurationMs > 15_000L) {
-                    INITIAL_BACKOFF_MS
+                if (session != null) {
+                    if (hasConnectedOnce.getAndSet(1) == 1) {
+                        reconnectCounter.incrementAndGet()
+                    }
+                    backoffMs = INITIAL_BACKOFF_MS
+                    try {
+                        session.sessionClosed.await()
+                    } finally {
+                        cleanupSession(session.ws)
+                    }
+                    val durationMs = System.currentTimeMillis() - sessionStartMs
+                    backoffMs = if (durationMs > 5_000L) INITIAL_BACKOFF_MS else backoffMs
                 } else {
-                    (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+                    backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
                 }
 
                 if (isActive) {
                     callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
-                    delay(backoffMs)
+                    // If network changed while connecting/disconnecting, retry immediately.
+                    if (networkEpoch.get() != epochBefore && networkAvailable.value) {
+                        backoffMs = INITIAL_BACKOFF_MS
+                    } else {
+                        delay(applyJitter(backoffMs))
+                    }
                 }
             }
         }
@@ -166,25 +294,44 @@ class BifrostWebSocketClient(
         heartbeatJob = null
         handshakeComplete = false
         activeCipher = null
+        currentRttMs = null
+        pendingPongDeferred?.cancel()
+        pendingPongDeferred = null
         runCatching { activeWebSocket?.close(1000, "Service stopped") }
         activeWebSocket = null
         unregisterNetworkCallback()
         synchronized(seenLock) { seenMsgIds.clear() }
+        synchronized(replayLock) { replayBuffer.clear() }
         callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
     }
 
-    fun sendControlEnvelope(envelope: PacketEnvelope): Boolean {
-        val ws = activeWebSocket ?: return false
-        val cipher = activeCipher ?: return false
-        if (!handshakeComplete) return false
+    fun sendControlEnvelope(
+        envelope: PacketEnvelope,
+        bufferOnDisconnect: Boolean = true,
+    ): Boolean {
+        val ws = activeWebSocket
+        val cipher = activeCipher
+        if (ws == null || cipher == null || !handshakeComplete) {
+            if (bufferOnDisconnect && isReplayable(envelope.payload)) {
+                enqueueForReplay(envelope)
+            }
+            return false
+        }
 
         return try {
             val jsonBytes = BifrostJson.encodeToString(PacketEnvelope.serializer(), envelope)
                 .toByteArray(Charsets.UTF_8)
             val encrypted = cipher.sealFrame(BifrostConstants.FRAME_KIND_CONTROL, jsonBytes)
-            ws.send(encrypted.toByteString())
+            val ok = ws.send(encrypted.toByteString())
+            if (!ok && bufferOnDisconnect && isReplayable(envelope.payload)) {
+                enqueueForReplay(envelope)
+            }
+            ok
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to encrypt/send control envelope", t)
+            if (bufferOnDisconnect && isReplayable(envelope.payload)) {
+                enqueueForReplay(envelope)
+            }
             ws.close(BifrostConstants.CLOSE_PROTOCOL_VIOLATION, "Encrypt failure")
             false
         }
@@ -195,7 +342,6 @@ class BifrostWebSocketClient(
         val cipher = activeCipher ?: return false
         if (!handshakeComplete) return false
 
-        // Backpressure so streaming large files stays O(chunkSize) RAM on Android.
         var waited = 0
         while (ws.queueSize() > MAX_SEND_QUEUE_BYTES && waited < 200) {
             delay(25L)
@@ -214,31 +360,168 @@ class BifrostWebSocketClient(
         }
     }
 
-    private suspend fun runSingleSession(endpoint: String, pairingKey: String): Boolean {
-        callbacks.onConnectionStateChanged(ConnectionState.Connecting(endpoint))
+    /**
+     * Sends a Screen (`0x03`) or Camera (`0x04`) video frame, dropping immediately if the
+     * WebSocket outbound buffer is congested so control messages stay low-latency.
+     */
+    fun sendVideoFrame(frameKind: Byte, frame: VideoStreamFrame): Boolean {
+        val ws = activeWebSocket ?: return false
+        val cipher = activeCipher ?: return false
+        if (!handshakeComplete) return false
+        if (ws.queueSize() > MAX_VIDEO_QUEUE_BYTES) {
+            return false
+        }
+        return try {
+            val body = frame.encodeBody()
+            val encrypted = cipher.sealFrame(frameKind, body)
+            ws.send(encrypted.toByteString())
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to send video frame (0x%02x): ${t.message}".format(frameKind))
+            false
+        }
+    }
 
+    private fun onNetworkChanged(reason: String) {
+        networkEpoch.incrementAndGet()
+        if (!screenOn && reason == "onCapabilitiesChanged") {
+            return
+        }
+        if (reason == "wifi_upgrade") {
+            Log.i(TAG, "Network upgraded to Wi-Fi; re-evaluating LAN endpoint")
+            forceDropConnection()
+        } else if (!networkAvailable.value) {
+            forceDropConnection()
+        }
+    }
+
+    private fun orderEndpointsLanFirst(endpoints: List<String>): List<String> {
+        val clean = endpoints.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val lan = clean.filter { classifyEndpointTransport(it) == TransportKind.LAN }
+        val tailscale = clean.filter { classifyEndpointTransport(it) == TransportKind.TAILSCALE }
+        val other = clean.filter {
+            val kind = classifyEndpointTransport(it)
+            kind != TransportKind.LAN && kind != TransportKind.TAILSCALE
+        }
+        return lan + tailscale + other
+    }
+
+    private suspend fun raceAndConnect(
+        endpoints: List<String>,
+        pairingKey: String,
+    ): ActiveSession? {
+        val hasLan = endpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
+        callbacks.onConnectionStateChanged(ConnectionState.Connecting(endpoints.first()))
+
+        val winner = CompletableDeferred<ActiveSession?>()
+        val pendingCount = AtomicInteger(endpoints.size)
+        val attemptJobs = mutableListOf<Job>()
+        val openedSockets = mutableListOf<WebSocket>()
+        val socketsLock = Any()
+
+        endpoints.forEach { endpoint ->
+            val transportKind = classifyEndpointTransport(endpoint)
+            val staggerMs = if (hasLan && transportKind != TransportKind.LAN) {
+                TAILSCALE_STAGGER_MS
+            } else {
+                0L
+            }
+
+            val job = scope.launch(Dispatchers.IO) {
+                if (staggerMs > 0L) {
+                    delay(staggerMs)
+                }
+                if (winner.isCompleted || !isActive) {
+                    if (pendingCount.decrementAndGet() == 0 && !winner.isCompleted) {
+                        winner.complete(null)
+                    }
+                    return@launch
+                }
+
+                val candidate = attemptHandshake(endpoint, pairingKey, transportKind) { ws ->
+                    synchronized(socketsLock) { openedSockets.add(ws) }
+                }
+
+                if (candidate != null) {
+                    if (winner.complete(candidate)) {
+                        // We won the race; close any other in-flight sockets.
+                        synchronized(socketsLock) {
+                            openedSockets.forEach { other ->
+                                if (other !== candidate.ws) {
+                                    runCatching { other.cancel() }
+                                }
+                            }
+                        }
+                    } else {
+                        runCatching { candidate.ws.close(1000, "Race lost") }
+                    }
+                } else {
+                    if (pendingCount.decrementAndGet() == 0 && !winner.isCompleted) {
+                        winner.complete(null)
+                    }
+                }
+            }
+            attemptJobs.add(job)
+        }
+
+        val won = winner.await()
+        attemptJobs.forEach { it.cancel() }
+        synchronized(socketsLock) {
+            openedSockets.forEach { other ->
+                if (won == null || other !== won.ws) {
+                    runCatching { other.cancel() }
+                }
+            }
+        }
+
+        if (won != null) {
+            activeWebSocket = won.ws
+            activeCipher = won.cipher
+            currentTransportKind = won.transportKind
+            currentRttMs = null
+            lastRxActivityMs = System.currentTimeMillis()
+            handshakeComplete = true
+
+            callbacks.onConnectionStateChanged(
+                ConnectionState.Connected(won.endpoint, won.serverDeviceId)
+            )
+            callbacks.onHandshakeCompleted(won.endpoint, won.serverDeviceId, won.transportKind)
+
+            // Flush bounded outbound replay buffer, then trigger state reconciliation.
+            flushReplayBuffer()
+            sendStateSyncRequest()
+            startAdaptiveHeartbeat(won.ws)
+        }
+
+        return won
+    }
+
+    private suspend fun attemptHandshake(
+        endpoint: String,
+        pairingKey: String,
+        transportKind: TransportKind,
+        onSocketCreated: (WebSocket) -> Unit,
+    ): ActiveSession? {
         val localDeviceId = callbacks.localDeviceId()
         val psk = BifrostCrypto.derivePsk(pairingKey)
         val clientPriv = BifrostCrypto.generateX25519PrivateKey()
         val clientPub = BifrostCrypto.x25519PublicFromPrivate(clientPriv)
         val clientNonce = BifrostCrypto.randomBytes(32)
 
-        val sessionClosed = CompletableDeferred<Boolean>()
-        val handshakeDone = CompletableDeferred<Boolean>()
-
         val request = try {
             Request.Builder().url(endpoint).build()
         } catch (t: Throwable) {
             Log.e(TAG, "Invalid WebSocket URL: $endpoint", t)
-            return false
+            return null
         }
+
+        val sessionClosed = CompletableDeferred<Boolean>()
+        val handshakeResult = CompletableDeferred<ActiveSession?>()
+
+        val localCipher = AtomicReference<FrameCipher?>(null)
+        val localHandshakeDone = AtomicBoolean(false)
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                activeWebSocket = webSocket
-                handshakeComplete = false
-                activeCipher = null
-
                 val hello = HandshakeMessage.Hello(
                     version = BifrostConstants.PROTOCOL_VERSION,
                     clientDeviceId = localDeviceId,
@@ -250,7 +533,7 @@ class BifrostWebSocketClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (handshakeComplete) {
+                if (localHandshakeDone.get()) {
                     Log.w(TAG, "Protocol violation: received Text frame after handshake lock")
                     webSocket.close(
                         BifrostConstants.CLOSE_PROTOCOL_VIOLATION,
@@ -263,17 +546,19 @@ class BifrostWebSocketClient(
                     val msg = BifrostJson.decodeFromString(HandshakeMessage.serializer(), text)
                     if (msg !is HandshakeMessage.HelloAck) {
                         webSocket.close(BifrostConstants.CLOSE_AUTH_FAILED, "Expected hello_ack")
-                        handshakeDone.complete(false)
+                        handshakeResult.complete(null)
                         return
                     }
-                    if (msg.version != BifrostConstants.PROTOCOL_VERSION) {
+                    if (msg.version < BifrostConstants.MIN_SUPPORTED_PROTOCOL_VERSION ||
+                        msg.version > BifrostConstants.PROTOCOL_VERSION
+                    ) {
                         webSocket.close(BifrostConstants.CLOSE_AUTH_FAILED, "Unsupported version")
-                        handshakeDone.complete(false)
+                        handshakeResult.complete(null)
                         return
                     }
                     if (msg.serverDeviceId.isBlank() || msg.serverDeviceId == localDeviceId) {
                         webSocket.close(BifrostConstants.CLOSE_AUTH_FAILED, "Invalid server_device_id")
-                        handshakeDone.complete(false)
+                        handshakeResult.complete(null)
                         return
                     }
 
@@ -305,7 +590,7 @@ class BifrostWebSocketClient(
                     if (!validServer) {
                         Log.w(TAG, "Handshake failed: invalid server_tag (wrong PSK?)")
                         webSocket.close(BifrostConstants.CLOSE_AUTH_FAILED, "Invalid server_tag")
-                        handshakeDone.complete(false)
+                        handshakeResult.complete(null)
                         return
                     }
 
@@ -323,29 +608,36 @@ class BifrostWebSocketClient(
                     )
                     webSocket.send(confirmJson)
 
-                    // Lock connection into encrypted binary-only mode.
-                    activeCipher = FrameCipher.newClient(keys)
-                    handshakeComplete = true
-                    handshakeDone.complete(true)
+                    val cipher = FrameCipher.newClient(keys)
+                    localCipher.set(cipher)
+                    localHandshakeDone.set(true)
 
-                    callbacks.onConnectionStateChanged(
-                        ConnectionState.Connected(endpoint, msg.serverDeviceId)
+                    handshakeResult.complete(
+                        ActiveSession(
+                            ws = webSocket,
+                            cipher = cipher,
+                            endpoint = endpoint,
+                            serverDeviceId = msg.serverDeviceId,
+                            transportKind = transportKind,
+                            sessionClosed = sessionClosed,
+                        )
                     )
-                    callbacks.onHandshakeCompleted(endpoint, msg.serverDeviceId)
-                    startAdaptiveHeartbeat(webSocket)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Handshake error: ${t.message}")
+                    Log.e(TAG, "Handshake error on $endpoint: ${t.message}")
                     webSocket.close(BifrostConstants.CLOSE_AUTH_FAILED, "Handshake failed")
-                    handshakeDone.complete(false)
+                    handshakeResult.complete(null)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!handshakeComplete) {
+                if (!localHandshakeDone.get()) {
                     webSocket.close(
                         BifrostConstants.CLOSE_PROTOCOL_VIOLATION,
                         "Binary frame before handshake",
                     )
+                    return
+                }
+                if (activeWebSocket !== webSocket) {
                     return
                 }
                 if (bytes.size > BifrostConstants.MAX_FRAME_BYTES) {
@@ -356,9 +648,10 @@ class BifrostWebSocketClient(
                     return
                 }
 
-                val cipher = activeCipher ?: return
+                val cipher = localCipher.get() ?: return
                 try {
                     val (frameKind, body) = cipher.openFrame(bytes.toByteArray())
+                    lastRxActivityMs = System.currentTimeMillis()
                     when (frameKind) {
                         BifrostConstants.FRAME_KIND_CONTROL -> {
                             val jsonText = body.toString(Charsets.UTF_8)
@@ -371,6 +664,12 @@ class BifrostWebSocketClient(
                         BifrostConstants.FRAME_KIND_FILE_CHUNK -> {
                             val chunk = FileChunkFrame.decodeBody(body)
                             callbacks.onFileChunk(chunk)
+                        }
+                        BifrostConstants.FRAME_KIND_SCREEN_FRAME,
+                        BifrostConstants.FRAME_KIND_CAMERA_FRAME,
+                        -> {
+                            val frame = VideoStreamFrame.decodeBody(body)
+                            callbacks.onVideoFrame(frameKind, frame)
                         }
                         else -> {
                             webSocket.close(
@@ -394,37 +693,29 @@ class BifrostWebSocketClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 cleanupSession(webSocket)
-                handshakeDone.complete(false)
-                sessionClosed.complete(handshakeComplete)
+                handshakeResult.complete(null)
+                sessionClosed.complete(localHandshakeDone.get())
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.w(TAG, "WebSocket failure on $endpoint: ${t.message}")
                 cleanupSession(webSocket)
-                handshakeDone.complete(false)
+                handshakeResult.complete(null)
                 sessionClosed.complete(false)
             }
         }
 
         val ws = okHttpClient.newWebSocket(request, listener)
-        activeWebSocket = ws
+        onSocketCreated(ws)
 
         val hsResult = withTimeoutOrNull(BifrostConstants.HANDSHAKE_TIMEOUT_MS) {
-            handshakeDone.await()
+            handshakeResult.await()
         }
-        if (hsResult != true) {
-            ws.close(BifrostConstants.CLOSE_AUTH_FAILED, "Handshake timeout")
-            cleanupSession(ws)
-            return false
+        if (hsResult == null) {
+            runCatching { ws.close(BifrostConstants.CLOSE_AUTH_FAILED, "Handshake timeout") }
+            return null
         }
-
-        // Wait until the active session closes or scope cancels.
-        try {
-            sessionClosed.await()
-        } finally {
-            cleanupSession(ws)
-        }
-        return true
+        return hsResult
     }
 
     private fun handleDecodedEnvelope(envelope: PacketEnvelope) {
@@ -441,18 +732,29 @@ class BifrostWebSocketClient(
             }
         }
 
-        if (envelope.payload is PacketPayload.Ping) {
-            val pong = PacketEnvelope.newUnicast(
-                originId = callbacks.localDeviceId(),
-                targetId = envelope.originId,
-                lamportTs = callbacks.nextLamportTs(),
-                payload = PacketPayload.Pong(
-                    seq = envelope.payload.seq,
-                    pingSentAtMs = envelope.payload.sentAtMs,
-                ),
-            )
-            sendControlEnvelope(pong)
-            return
+        when (val payload = envelope.payload) {
+            is PacketPayload.Ping -> {
+                val pong = PacketEnvelope.newUnicast(
+                    originId = callbacks.localDeviceId(),
+                    targetId = envelope.originId,
+                    lamportTs = callbacks.nextLamportTs(),
+                    payload = PacketPayload.Pong(
+                        seq = payload.seq,
+                        pingSentAtMs = payload.sentAtMs,
+                    ),
+                )
+                sendControlEnvelope(pong, bufferOnDisconnect = false)
+                return
+            }
+            is PacketPayload.Pong -> {
+                val now = System.currentTimeMillis()
+                val rtt = (now - payload.pingSentAtMs).coerceIn(0L, 60_000L).toInt()
+                currentRttMs = rtt
+                pendingPongDeferred?.complete(payload.seq)
+                callbacks.onRttMeasured(rtt)
+                return
+            }
+            else -> Unit
         }
 
         callbacks.onControlEnvelope(envelope)
@@ -461,31 +763,106 @@ class BifrostWebSocketClient(
     private fun startAdaptiveHeartbeat(ws: WebSocket) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.IO) {
+            // Send an initial quick Ping shortly after connect to measure RTT immediately.
+            delay(500L)
             while (isActive && activeWebSocket === ws && handshakeComplete) {
-                val intervalMs = if (screenOn) HEARTBEAT_SCREEN_ON_MS else HEARTBEAT_SCREEN_OFF_MS
-                delay(intervalMs)
-                if (!isActive || activeWebSocket !== ws || !handshakeComplete) break
-
+                val pingSentAt = System.currentTimeMillis()
                 val seq = pingSeq.incrementAndGet()
+                val pongWaiter = CompletableDeferred<Long>()
+                pendingPongDeferred = pongWaiter
+
                 val pingEnv = PacketEnvelope.newBroadcast(
                     originId = callbacks.localDeviceId(),
                     lamportTs = callbacks.nextLamportTs(),
                     payload = PacketPayload.Ping(
                         seq = seq,
-                        sentAtMs = System.currentTimeMillis(),
+                        sentAtMs = pingSentAt,
                     ),
                 )
-                if (!sendControlEnvelope(pingEnv)) {
+                if (!sendControlEnvelope(pingEnv, bufferOnDisconnect = false)) {
                     break
                 }
+
+                // Strict 5s pong / activity timeout for fast dead-peer detection.
+                val pongResult = withTimeoutOrNull(PONG_TIMEOUT_MS) {
+                    pongWaiter.await()
+                }
+                if (pongResult == null && lastRxActivityMs < pingSentAt) {
+                    Log.w(TAG, "Dead peer detected: no Pong or incoming frame within ${PONG_TIMEOUT_MS}ms")
+                    runCatching { ws.cancel() }
+                    break
+                }
+
+                val intervalMs = if (screenOn) HEARTBEAT_SCREEN_ON_MS else HEARTBEAT_SCREEN_OFF_MS
+                delay(intervalMs)
             }
         }
+    }
+
+    private fun isReplayable(payload: PacketPayload): Boolean = when (payload) {
+        is PacketPayload.Ping,
+        is PacketPayload.Pong,
+        is PacketPayload.StateSyncRequest,
+        -> false
+        else -> true
+    }
+
+    private fun enqueueForReplay(envelope: PacketEnvelope) {
+        val now = System.currentTimeMillis()
+        synchronized(replayLock) {
+            pruneReplayLocked(now)
+            while (replayBuffer.size >= REPLAY_BUFFER_CAPACITY) {
+                replayBuffer.removeFirst()
+            }
+            replayBuffer.addLast(BufferedEnvelope(envelope, now))
+        }
+    }
+
+    private fun flushReplayBuffer() {
+        val now = System.currentTimeMillis()
+        val toSend = synchronized(replayLock) {
+            pruneReplayLocked(now)
+            val copy = replayBuffer.map { it.envelope }
+            replayBuffer.clear()
+            copy
+        }
+        for (env in toSend) {
+            if (!sendControlEnvelope(env, bufferOnDisconnect = true)) {
+                break
+            }
+        }
+    }
+
+    private fun pruneReplayLocked(nowMs: Long) {
+        while (replayBuffer.isNotEmpty() && nowMs - replayBuffer.first().enqueuedAtMs > REPLAY_BUFFER_TTL_MS) {
+            replayBuffer.removeFirst()
+        }
+    }
+
+    private fun sendStateSyncRequest() {
+        val env = PacketEnvelope.newBroadcast(
+            originId = callbacks.localDeviceId(),
+            lamportTs = callbacks.nextLamportTs(),
+            payload = PacketPayload.StateSyncRequest(
+                lastKnownLamportTs = callbacks.nextLamportTs(),
+                lastClipboardSha256 = callbacks.lastClipboardSha256(),
+            ),
+        )
+        sendControlEnvelope(env, bufferOnDisconnect = false)
+    }
+
+    private fun applyJitter(baseMs: Long): Long {
+        val delta = (baseMs * 0.2).toLong().coerceAtLeast(1L)
+        val jitter = Random.nextLong(-delta, delta + 1L)
+        return (baseMs + jitter).coerceAtLeast(100L)
     }
 
     private fun cleanupSession(ws: WebSocket) {
         if (activeWebSocket === ws) {
             heartbeatJob?.cancel()
             heartbeatJob = null
+            pendingPongDeferred?.cancel()
+            pendingPongDeferred = null
             handshakeComplete = false
             activeCipher = null
             activeWebSocket = null

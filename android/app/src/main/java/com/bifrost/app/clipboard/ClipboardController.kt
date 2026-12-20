@@ -5,12 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.bifrost.app.clipboard.xposed.LsposedStatus
-import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.protocol.PacketPayload
 import com.bifrost.app.service.ClipboardModePreference
 import com.bifrost.app.service.ClipboardModeStatus
@@ -21,10 +21,13 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
- * Coordinates Android 14/15+ clipboard sync across all three modes:
+ * Coordinates Android 14/15/16 clipboard sync across all three modes:
  * 1. LSPosed hook (native background ClipboardManager listener)
  * 2. Privileged Root (su + app_process Binder listener over LocalSocket)
  * 3. Standard Non-Root Fallback (instant Desktop->Android writes, plus focus/tile/share/notif reads)
+ *
+ * v2 fixes `ClipData.Item.uri` (`content://` image URIs -> `ContentResolver.openInputStream`
+ * -> `BitmapFactory.decodeStream` -> PNG bytes + RGBA8 pixel alias hash, up to 16 MiB).
  */
 class ClipboardController(
     private val context: Context,
@@ -145,10 +148,11 @@ class ClipboardController(
 
         val uri = item.uri
         if (uri != null) {
-            val mime = context.contentResolver.getType(uri)
-                ?: if (clip.description.mimeTypeCount > 0) clip.description.getMimeType(0) else null
-            if (mime != null && mime.startsWith("image/", ignoreCase = true)) {
-                return captureImageFromUri(uri)
+            val mime = resolveUriMime(clip, uri)
+            if (mime == null || mime.startsWith("image/", ignoreCase = true) || uri.scheme == "content") {
+                if (captureImageFromUri(uri)) {
+                    return true
+                }
             }
         }
 
@@ -159,28 +163,57 @@ class ClipboardController(
         return false
     }
 
+    private fun resolveUriMime(clip: ClipData, uri: Uri): String? {
+        val fromResolver = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        if (!fromResolver.isNullOrBlank()) return fromResolver
+        val desc = clip.description
+        for (i in 0 until desc.mimeTypeCount) {
+            val m = desc.getMimeType(i)
+            if (m.startsWith("image/", ignoreCase = true)) return m
+        }
+        return if (desc.mimeTypeCount > 0) desc.getMimeType(0) else null
+    }
+
     fun publishExplicitText(text: String): Boolean {
         val bytes = text.toByteArray(Charsets.UTF_8)
         return processLocalCapture(ClipboardMime.PLAIN_TEXT, bytes, null)
     }
 
-    fun captureImageFromUri(uri: android.net.Uri): Boolean {
+    fun publishExplicitPng(pngBytes: ByteArray, precomputedAlias: String? = null): Boolean {
+        if (pngBytes.isEmpty() || pngBytes.size > tracker.maxBytes()) return false
+        val alias = precomputedAlias ?: runCatching {
+            val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+            if (bmp != null) {
+                try {
+                    computeBitmapRgbaHash(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+            } else {
+                null
+            }
+        }.getOrNull()
+        return processLocalCapture(ClipboardMime.IMAGE_PNG, pngBytes, alias)
+    }
+
+    fun captureImageFromUri(uri: Uri): Boolean {
+        val maxBytes = tracker.maxBytes()
         return try {
-            val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return false
-            if (raw.isEmpty() || raw.size > BifrostConstants.MAX_CLIPBOARD_BYTES * 2) return false
-            val bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return false
+            // Try decoding stream directly so content:// providers with unknown sizes work cleanly.
+            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: return false
+
             try {
                 val alias = computeBitmapRgbaHash(bitmap)
-                val pngBytes = if (isPngHeader(raw) && raw.size <= BifrostConstants.MAX_CLIPBOARD_BYTES) {
-                    raw
-                } else {
-                    ByteArrayOutputStream().use { baos ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                        baos.toByteArray()
-                    }
+                val pngBytes = ByteArrayOutputStream().use { baos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                    baos.toByteArray()
                 }
-                if (pngBytes.size > BifrostConstants.MAX_CLIPBOARD_BYTES) return false
+                if (pngBytes.isEmpty() || pngBytes.size > maxBytes) {
+                    Log.w(TAG, "Captured image PNG size ${pngBytes.size} exceeds cap $maxBytes")
+                    return false
+                }
                 processLocalCapture(ClipboardMime.IMAGE_PNG, pngBytes, alias)
             } finally {
                 bitmap.recycle()
@@ -203,7 +236,7 @@ class ClipboardController(
 
     /**
      * Writes an incoming remote clipboard payload directly to Android's ClipboardManager.
-     * Works reliably in background on Android 14/15 without root!
+     * Works reliably in background on Android 14/15/16 without root!
      */
     fun writeRemoteClipboard(payload: ClipboardPayload) {
         when (payload.mime) {
@@ -234,7 +267,6 @@ class ClipboardController(
                         }
 
                         val clipDir = File(context.cacheDir, "clipboard").apply { mkdirs() }
-                        // Keep only the latest cached image to avoid cache growth
                         clipDir.listFiles()?.forEach { old ->
                             if (old.name.startsWith("clip_")) old.delete()
                         }

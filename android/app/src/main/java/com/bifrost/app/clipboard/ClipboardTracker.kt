@@ -48,19 +48,23 @@ data class ClipboardStateEntry(
 class ClipboardValidationException(message: String) : Exception(message)
 
 /**
- * Exact implementation of docs/PROTOCOL.md Section 6:
+ * Exact implementation of docs/PROTOCOL.md Section 6 (v2):
  * - SHA-256 deduplication + 5s suppression TTL
  * - Decoded RGBA8 pixel alias hashing (prevents OS PNG re-compression loops)
  * - Deterministic (lamportTs, originId) total ordering
- * - 8 MiB payload cap
+ * - Default 16 MiB payload cap (configurable up to 32 MiB)
+ * - Cached `currentPayload` for `state_sync_request` reconciliation
  */
 class ClipboardTracker(
     private val localDeviceId: String,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    maxBytes: Int = BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES,
 ) {
     private val lock = Any()
+    private var maxClipboardBytes: Int = maxBytes.coerceIn(1, BifrostConstants.MAX_CLIPBOARD_BYTES)
     private var lamportClock: Long = 0L
     private var currentState: ClipboardStateEntry? = null
+    private var currentPayload: ClipboardPayload? = null
     private val recentHashes = ArrayDeque<Pair<String, Long>>()
     private val aliasHashes = ArrayDeque<Pair<String, Long>>()
 
@@ -93,9 +97,28 @@ class ClipboardTracker(
         }
     }
 
+    fun maxBytes(): Int = synchronized(lock) { maxClipboardBytes }
+
+    fun setMaxBytes(newMaxBytes: Int) = synchronized(lock) {
+        maxClipboardBytes = newMaxBytes.coerceIn(1, BifrostConstants.MAX_CLIPBOARD_BYTES)
+    }
+
     fun currentLamport(): Long = synchronized(lock) { lamportClock }
 
     fun currentState(): ClipboardStateEntry? = synchronized(lock) { currentState }
+
+    fun currentPayload(): ClipboardPayload? = synchronized(lock) { currentPayload }
+
+    fun buildCurrentClipboardUpdate(): Pair<Long, PacketPayload.ClipboardUpdate>? = synchronized(lock) {
+        val state = currentState ?: return null
+        val payload = currentPayload ?: return null
+        state.lamportTs to PacketPayload.ClipboardUpdate(
+            mimeType = payload.mime.mimeType,
+            sha256 = payload.sha256Hex,
+            byteLen = payload.bytes.size,
+            dataB64 = Base64.getEncoder().encodeToString(payload.bytes),
+        )
+    }
 
     fun tickLamport(): Long = synchronized(lock) {
         lamportClock += 1L
@@ -123,7 +146,7 @@ class ClipboardTracker(
         rawBytes: ByteArray,
         pixelAliasHash: String? = null,
     ): Pair<Long, PacketPayload.ClipboardUpdate>? = synchronized(lock) {
-        if (rawBytes.isEmpty() || rawBytes.size > BifrostConstants.MAX_CLIPBOARD_BYTES) {
+        if (rawBytes.isEmpty() || rawBytes.size > maxClipboardBytes) {
             return null
         }
 
@@ -144,17 +167,23 @@ class ClipboardTracker(
         }
 
         lamportClock += 1L
+        val copied = rawBytes.copyOf()
         currentState = ClipboardStateEntry(
             sha256 = hash,
             lamportTs = lamportClock,
             originId = localDeviceId,
         )
+        currentPayload = ClipboardPayload(
+            mime = mime,
+            bytes = copied,
+            sha256Hex = hash,
+        )
 
-        val encoded = Base64.getEncoder().encodeToString(rawBytes)
+        val encoded = Base64.getEncoder().encodeToString(copied)
         return lamportClock to PacketPayload.ClipboardUpdate(
             mimeType = mime.mimeType,
             sha256 = hash,
-            byteLen = rawBytes.size,
+            byteLen = copied.size,
             dataB64 = encoded,
         )
     }
@@ -171,9 +200,9 @@ class ClipboardTracker(
         val mime = ClipboardMime.fromMime(payload.mimeType)
             ?: throw ClipboardValidationException("Unsupported clipboard MIME type: ${payload.mimeType}")
 
-        if (payload.byteLen <= 0 || payload.byteLen > BifrostConstants.MAX_CLIPBOARD_BYTES) {
+        if (payload.byteLen <= 0 || payload.byteLen > maxClipboardBytes) {
             throw ClipboardValidationException(
-                "Clipboard byte_len out of bounds: ${payload.byteLen}"
+                "Clipboard byte_len out of bounds: ${payload.byteLen} (max=$maxClipboardBytes)"
             )
         }
 
@@ -225,18 +254,20 @@ class ClipboardTracker(
             return null
         }
 
+        val clipPayload = ClipboardPayload(
+            mime = mime,
+            bytes = decoded,
+            sha256Hex = actualHash,
+        )
         recentHashes.addLast(actualHash to now)
         currentState = ClipboardStateEntry(
             sha256 = actualHash,
             lamportTs = remoteLamportTs,
             originId = originId,
         )
+        currentPayload = clipPayload
 
-        return ClipboardPayload(
-            mime = mime,
-            bytes = decoded,
-            sha256Hex = actualHash,
-        )
+        return clipPayload
     }
 
     private fun pruneExpiredLocked(nowMs: Long) {

@@ -163,9 +163,18 @@ class RootClipboardBridge(
                     if (uriStr.isBlank()) return
                     val uri = Uri.parse(uriStr)
                     context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val raw = stream.readBytes()
-                        if (raw.isNotEmpty() && raw.size <= BifrostConstants.MAX_CLIPBOARD_BYTES * 2) {
-                            decodeAndEmitPng(raw)
+                        val bitmap = BitmapFactory.decodeStream(stream) ?: return@use
+                        try {
+                            val alias = computeBitmapRgbaHash(bitmap)
+                            val pngBytes = ByteArrayOutputStream().use { baos ->
+                                bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                                baos.toByteArray()
+                            }
+                            if (pngBytes.isNotEmpty() && pngBytes.size <= BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES) {
+                                onLocalClipCaptured(ClipboardMime.IMAGE_PNG, pngBytes, alias)
+                            }
+                        } finally {
+                            bitmap.recycle()
                         }
                     }
                 }
@@ -180,7 +189,7 @@ class RootClipboardBridge(
         try {
             val alias = computeBitmapRgbaHash(bitmap)
             val pngBytes = if (isPngHeader(rawImageBytes) &&
-                rawImageBytes.size <= BifrostConstants.MAX_CLIPBOARD_BYTES
+                rawImageBytes.size <= BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES
             ) {
                 rawImageBytes
             } else {
@@ -189,7 +198,7 @@ class RootClipboardBridge(
                     baos.toByteArray()
                 }
             }
-            if (pngBytes.size <= BifrostConstants.MAX_CLIPBOARD_BYTES) {
+            if (pngBytes.size <= BifrostConstants.DEFAULT_MAX_CLIPBOARD_BYTES) {
                 onLocalClipCaptured(ClipboardMime.IMAGE_PNG, pngBytes, alias)
             }
         } finally {

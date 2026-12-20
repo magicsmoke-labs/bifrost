@@ -250,12 +250,16 @@ class FrameCipher private constructor(
             System.arraycopy(seqBe8, 0, nonce, 4, 8)
             return nonce
         }
+
+        private fun isValidFrameKind(frameKind: Byte): Boolean =
+            frameKind == BifrostConstants.FRAME_KIND_CONTROL ||
+                frameKind == BifrostConstants.FRAME_KIND_FILE_CHUNK ||
+                frameKind == BifrostConstants.FRAME_KIND_SCREEN_FRAME ||
+                frameKind == BifrostConstants.FRAME_KIND_CAMERA_FRAME
     }
 
     fun sealFrame(frameKind: Byte, body: ByteArray): ByteArray = synchronized(txLock) {
-        if (frameKind != BifrostConstants.FRAME_KIND_CONTROL &&
-            frameKind != BifrostConstants.FRAME_KIND_FILE_CHUNK
-        ) {
+        if (!isValidFrameKind(frameKind)) {
             throw BifrostCryptoException("Unsupported frame kind: 0x%02x".format(frameKind))
         }
         if (txSeq == ULong.MAX_VALUE) {
@@ -323,9 +327,7 @@ class FrameCipher private constructor(
         }
 
         val frameKind = plaintext[0]
-        if (frameKind != BifrostConstants.FRAME_KIND_CONTROL &&
-            frameKind != BifrostConstants.FRAME_KIND_FILE_CHUNK
-        ) {
+        if (!isValidFrameKind(frameKind)) {
             throw BifrostCryptoException("Unknown frame kind: 0x%02x".format(frameKind))
         }
 
