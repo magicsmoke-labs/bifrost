@@ -42,8 +42,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const PONG_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TAILSCALE_STAGGER_DELAY: Duration = Duration::from_millis(300);
 const SEEN_MSG_CAPACITY: usize = 4096;
@@ -677,21 +677,29 @@ impl MeshState {
             let mut replaced_tx = None;
 
             if let Some(existing) = router.direct_peers.get(&peer_id) {
-                let existing_prio = transport_priority(existing.transport_kind);
-                let new_prio = transport_priority(transport_kind);
-                if new_prio > existing_prio {
-                    // Existing link has strictly better transport (e.g. LAN over Tailscale).
-                    return Err(CLOSE_CODE_DUPLICATE_PEER);
-                } else if new_prio == existing_prio && existing.is_outbound != is_outbound {
-                    let prefer_outbound = self.prefers_outbound(&peer_id);
-                    let new_is_preferred = is_outbound == prefer_outbound;
-                    if !new_is_preferred {
+                // Only apply deterministic mutual-dial tie-breaking when opposite directions
+                // collide (one outbound + one inbound). Same-direction reconnects (e.g. Android
+                // reconnecting over LAN or failing over from stale LAN to Tailscale) ALWAYS
+                // atomically replace the superseded session so the peer never drops to 0 online.
+                if existing.is_outbound != is_outbound {
+                    let existing_prio = transport_priority(existing.transport_kind);
+                    let new_prio = transport_priority(transport_kind);
+                    if new_prio > existing_prio {
                         return Err(CLOSE_CODE_DUPLICATE_PEER);
+                    } else if new_prio == existing_prio {
+                        let prefer_outbound = self.prefers_outbound(&peer_id);
+                        let new_is_preferred = is_outbound == prefer_outbound;
+                        if !new_is_preferred {
+                            return Err(CLOSE_CODE_DUPLICATE_PEER);
+                        }
                     }
                 }
                 replaced_tx = Some(existing.tx.clone());
             }
 
+            // Atomically replace the active direct peer entry BEFORE closing the old socket,
+            // so `unregister_peer_connection` for the old `conn_id` is a clean no-op and
+            // `connected_peers()` never drops to 0 during handoff.
             router.direct_peers.insert(
                 peer_id.clone(),
                 DirectPeer {
@@ -705,6 +713,9 @@ impl MeshState {
             );
             router.routes.insert(peer_id.clone(), peer_id.clone());
 
+            if let Some(known) = router.known_peers.get_mut(&peer_id) {
+                known.transport_kind = transport_kind;
+            }
             let existing_presence = router.known_peers.get(&peer_id).cloned();
             let replayed_peers: Vec<PeerInfo> = router
                 .known_peers
@@ -718,10 +729,15 @@ impl MeshState {
         };
 
         if let Some(old) = old_tx {
+            if let Some(updated_presence) = existing_presence {
+                let _ = self
+                    .event_tx
+                    .send(MeshEvent::PeerPresenceUpdated(updated_presence));
+            }
             let _ = old
                 .send(OutboundFrame::Close(
                     CLOSE_CODE_DUPLICATE_PEER,
-                    "replaced by preferred duplicate link".into(),
+                    "replaced by newer session".into(),
                 ))
                 .await;
         } else {
@@ -2104,7 +2120,7 @@ where
                     std::future::pending::<()>().await;
                 }
             } => {
-                warn!(peer = %peer_id, "peer pong/activity timeout (5s); closing dead connection");
+                warn!(peer = %peer_id, "peer pong/activity timeout (15s); closing dead connection");
                 disconnect_reason = "heartbeat_timeout".into();
                 let _ = out_tx.send(OutboundFrame::Close(1001, "heartbeat timeout".into())).await;
                 break;

@@ -6,6 +6,7 @@ mod gui;
 mod logging;
 mod platform;
 mod state;
+mod ui;
 
 use anyhow::{Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
@@ -371,7 +372,7 @@ async fn run_daemon(
                     TrayCommand::ToggleWindow => {
                         if let Ok(mut guard) = shared.lock() {
                             guard.gui_toggle_requested = true;
-                            guard.request_repaint();
+                            guard.request_lifecycle_wake();
                         }
                     }
                     TrayCommand::TogglePause => {
@@ -395,7 +396,7 @@ async fn run_daemon(
                         info!("Quit requested from system tray");
                         if let Ok(mut guard) = shared.lock() {
                             guard.gui_quit_requested = true;
-                            guard.request_repaint();
+                            guard.request_lifecycle_wake();
                         }
                         break;
                     }

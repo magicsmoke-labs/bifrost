@@ -4,6 +4,11 @@ use crate::state::{
     ActiveCallState, ClipboardHistoryItem, DecodedVideoFrame, MirroredNotification,
     RemoteMediaState, SharedState, TransferDirection, TransferRecord, TransferState, UiAction,
 };
+use crate::ui::{
+    apply_hyperos_theme, card_frame, empty_state_card, page_header, paint_glowing_status_dot,
+    pill_badge, sidebar_nav_pill, ACCENT, ACCENT_AMBER, ACCENT_GREEN, ACCENT_PURPLE, ACCENT_RED,
+    BG_CARD, BG_CARD_ALT, BG_SIDEBAR, BG_WINDOW, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+};
 use anyhow::Result;
 use bifrost_core::clipboard::ClipboardMime;
 use bifrost_core::mesh::PeerInfo;
@@ -18,21 +23,8 @@ use eframe::egui::{
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
-
-// Palette — sleek dark theme
-const BG_WINDOW: Color32 = Color32::from_rgb(15, 17, 23);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(20, 23, 31);
-const BG_CARD: Color32 = Color32::from_rgb(28, 32, 44);
-const BG_CARD_ALT: Color32 = Color32::from_rgb(35, 40, 55);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 55, 74);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 241, 248);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 160, 184);
-const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
-const ACCENT_PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -101,11 +93,12 @@ impl BifrostApp {
         action_tx: mpsc::UnboundedSender<UiAction>,
         start_minimized: bool,
     ) -> Self {
-        apply_dark_theme(&cc.egui_ctx);
+        apply_hyperos_theme(&cc.egui_ctx);
 
         let initial_cfg = {
             let mut guard = shared.lock().expect("shared state mutex poisoned");
             guard.egui_ctx = Some(cc.egui_ctx.clone());
+            guard.gui_visible = !start_minimized;
             guard.config.clone()
         };
 
@@ -162,12 +155,18 @@ impl BifrostApp {
 
         if quit_req {
             self.quit_requested = true;
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.gui_visible = false;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return false;
         }
 
         if toggle_req {
             self.window_visible = !self.window_visible;
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.gui_visible = self.window_visible;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
             if self.window_visible {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -179,6 +178,9 @@ impl BifrostApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.window_visible = false;
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.gui_visible = false;
+            }
             return false;
         }
 
@@ -204,35 +206,25 @@ impl BifrostApp {
     fn render_sidebar(&mut self, ctx: &egui::Context, peer_count: usize, sync_paused: bool, notif_count: usize) {
         egui::SidePanel::left("bifrost_sidebar")
             .resizable(false)
-            .exact_width(210.0)
+            .exact_width(224.0)
             .frame(
                 Frame::none()
                     .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(14.0, 16.0))
+                    .inner_margin(Margin::symmetric(14.0, 18.0))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("BIFROST")
+                        RichText::new("Bifrost")
                             .font(FontId::proportional(20.0))
                             .strong()
-                            .color(ACCENT),
+                            .color(TEXT_PRIMARY),
                     );
-                    ui.label(
-                        RichText::new(format!("v{APP_VERSION}"))
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_MUTED),
-                    );
+                    pill_badge(ui, &format!("v{APP_VERSION}"), BG_CARD_ALT, TEXT_MUTED);
                 });
-                ui.add_space(4.0);
-                let status_color = if sync_paused {
-                    ACCENT_AMBER
-                } else if peer_count > 0 {
-                    ACCENT_GREEN
-                } else {
-                    TEXT_MUTED
-                };
+                ui.add_space(10.0);
+
                 let status_label = if sync_paused {
                     "Sync Paused".to_string()
                 } else if peer_count == 1 {
@@ -240,81 +232,73 @@ impl BifrostApp {
                 } else {
                     format!("{peer_count} devices online")
                 };
-                ui.label(RichText::new(format!("● {status_label}")).size(12.0).color(status_color));
+                let status_color = if sync_paused {
+                    ACCENT_AMBER
+                } else if peer_count > 0 {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                };
+                ui.horizontal(|ui| {
+                    paint_glowing_status_dot(ui, peer_count > 0, sync_paused);
+                    ui.label(RichText::new(status_label).size(12.5).color(status_color));
+                });
 
                 ui.add_space(16.0);
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                let nav_items = [
-                    (NavTab::MeshHub, format!("Mesh Hub ({peer_count})")),
-                    (NavTab::Clipboard, "Clipboard Hub".to_string()),
-                    (NavTab::FileTransfer, "File Transfer".to_string()),
-                    (NavTab::ScreenMirror, "Screen & Camera".to_string()),
-                    (
-                        NavTab::Notifications,
-                        if notif_count > 0 {
-                            format!("Notifs & Media ({notif_count})")
-                        } else {
-                            "Notifs & Media".to_string()
-                        },
-                    ),
-                    (NavTab::Settings, "Settings & QR".to_string()),
+                let nav_items: [(NavTab, &str, &str, Option<usize>); 6] = [
+                    (NavTab::MeshHub, "◈", "Mesh Hub", Some(peer_count)),
+                    (NavTab::Clipboard, "⧉", "Clipboard Hub", None),
+                    (NavTab::FileTransfer, "⇅", "File Transfer", None),
+                    (NavTab::ScreenMirror, "▣", "Screen & Camera", None),
+                    (NavTab::Notifications, "◉", "Notifs & Media", Some(notif_count)),
+                    (NavTab::Settings, "⚙", "Settings & QR", None),
                 ];
 
-                for (tab, label) in nav_items {
+                for (tab, icon, label, badge) in nav_items {
                     let selected = self.active_tab == tab;
-                    let fill = if selected {
-                        Color32::from_rgb(33, 55, 94)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_color = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(13.5)
-                            .color(text_color)
-                            .strong(),
-                    )
-                    .fill(fill)
-                    .stroke(if selected {
-                        Stroke::new(1.0_f32, ACCENT)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .rounding(Rounding::same(8.0))
-                    .min_size(Vec2::new(ui.available_width(), 36.0));
-                    if ui.add(btn).clicked() {
+                    if sidebar_nav_pill(ui, icon, label, badge, selected).clicked() {
                         self.active_tab = tab;
                     }
                     ui.add_space(4.0);
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
+                    Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Runs in system tray when closed")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    ui.add_space(8.0);
                     let pause_label = if sync_paused {
-                        "Resume Sync"
+                        "▶  Resume Sync"
                     } else {
-                        "Pause Sync"
+                        "⏸  Pause Sync"
                     };
                     let pause_btn = egui::Button::new(
                         RichText::new(pause_label)
                             .size(12.5)
+                            .strong()
                             .color(if sync_paused { ACCENT_AMBER } else { TEXT_PRIMARY }),
                     )
-                    .fill(BG_CARD)
+                    .fill(BG_CARD_ALT)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(6.0))
-                    .min_size(Vec2::new(ui.available_width(), 32.0));
+                    .rounding(Rounding::same(10.0))
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
                     if ui.add(pause_btn).clicked() {
                         self.send_action(UiAction::TogglePause);
                     }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Close window to minimize to tray")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
                 });
             });
     }
@@ -323,44 +307,41 @@ impl BifrostApp {
     // View 1: Mesh Hub (Devices)
     // =========================================================================
     fn render_mesh_hub(&mut self, ui: &mut egui::Ui, peers: &[PeerInfo], listen_addr: Option<&str>) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Mesh Hub").color(TEXT_PRIMARY).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        page_header(
+            ui,
+            "Mesh Hub",
+            "Connected devices across LAN and Tailscale. Drop files anywhere to send.",
+            |ui| {
                 if let Some(addr) = listen_addr {
                     pill_badge(ui, &format!("Hub: {addr}"), BG_CARD_ALT, TEXT_MUTED);
                 }
-            });
-        });
-        ui.label(
-            RichText::new("Connected devices across LAN and Tailscale. Drop files anywhere to send.")
-                .size(12.5)
-                .color(TEXT_MUTED),
+            },
         );
-        ui.add_space(12.0);
 
         if peers.is_empty() {
-            card_frame().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(
-                        RichText::new("No devices connected yet")
-                            .size(16.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Open Settings & QR Pairing to scan from Android or add peer URLs.")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(12.0);
-                    if ui.button("Open QR Pairing").clicked() {
-                        self.active_tab = NavTab::Settings;
-                    }
-                    ui.add_space(24.0);
-                });
+            empty_state_card(
+                ui,
+                "◈",
+                "No devices connected yet",
+                "Scan the desktop QR code from Bifrost Android or add peer endpoints in Settings.",
+            );
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Open QR Pairing")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .rounding(Rounding::same(10.0))
+                        .min_size(Vec2::new(160.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    self.active_tab = NavTab::Settings;
+                }
             });
             return;
         }
@@ -512,9 +493,11 @@ impl BifrostApp {
         history: &[ClipboardHistoryItem],
         sync_paused: bool,
     ) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Clipboard Hub").color(TEXT_PRIMARY).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        page_header(
+            ui,
+            "Clipboard Hub",
+            "Live bidirectional text & PNG image clipboard history (last 50 entries).",
+            |ui| {
                 if ui.button("Clear History").clicked() {
                     self.clipboard_textures.clear();
                     self.send_action(UiAction::ClearClipboardHistory);
@@ -527,27 +510,20 @@ impl BifrostApp {
                 if ui.button(pause_lbl).clicked() {
                     self.send_action(UiAction::TogglePause);
                 }
-            });
-        });
-        ui.label(
-            RichText::new("Live bidirectional text & PNG image clipboard history (last 50 entries).")
-                .size(12.5)
-                .color(TEXT_MUTED),
+            },
         );
-        ui.add_space(10.0);
 
         // Prune stale thumbnail textures
         let active_ids: std::collections::HashSet<u64> = history.iter().map(|h| h.id).collect();
         self.clipboard_textures.retain(|id, _| active_ids.contains(id));
 
         if history.is_empty() {
-            card_frame().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new("Copy text or an image on any connected device to see it here.")
-                        .color(TEXT_MUTED),
-                );
-            });
+            empty_state_card(
+                ui,
+                "⧉",
+                "Clipboard history is empty",
+                "Copy text or an image on any connected device to sync it here instantly.",
+            );
             return;
         }
 
@@ -635,15 +611,16 @@ impl BifrostApp {
         active: &[TransferRecord],
         history: &[TransferRecord],
     ) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("File Transfer").color(TEXT_PRIMARY).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        page_header(
+            ui,
+            "File Transfer",
+            "Streamed, SHA-256 verified file transfers across your devices.",
+            |ui| {
                 if ui.button("Open Downloads Folder").clicked() {
                     self.send_action(UiAction::OpenDownloads);
                 }
-            });
-        });
-        ui.add_space(8.0);
+            },
+        );
 
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -739,7 +716,12 @@ impl BifrostApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if history.is_empty() {
-                ui.label(RichText::new("No completed transfers yet.").size(12.5).color(TEXT_MUTED));
+                empty_state_card(
+                    ui,
+                    "⇅",
+                    "No completed transfers yet",
+                    "Drag and drop any file onto this window or click Choose File to Send.",
+                );
             }
             for tr in history {
                 card_frame().show(ui, |ui| {
@@ -797,14 +779,15 @@ impl BifrostApp {
             }
         }
 
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Screen Mirror & Remote Camera").color(TEXT_PRIMARY).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        page_header(
+            ui,
+            "Screen Mirror & Remote Camera",
+            "Low-latency Home Screen+ mirroring with remote touch & camera capture.",
+            |ui| {
                 ui.selectable_value(&mut self.viewer_mode, ViewerMode::Camera, "Remote Camera");
                 ui.selectable_value(&mut self.viewer_mode, ViewerMode::Screen, "Home Screen+");
-            });
-        });
-        ui.add_space(6.0);
+            },
+        );
 
         // Top control strip
         card_frame().show(ui, |ui| {
@@ -1190,8 +1173,12 @@ impl BifrostApp {
         remote_media: Option<&RemoteMediaState>,
         notifications: &[MirroredNotification],
     ) {
-        ui.heading(RichText::new("Notifications, Calls & Media").color(TEXT_PRIMARY).strong());
-        ui.add_space(8.0);
+        page_header(
+            ui,
+            "Notifications, Calls & Media",
+            "Mirrored Android alerts, quick-replies, call controls, and cross-device media.",
+            |_| {},
+        );
 
         // Active / Incoming Call Banner
         if let Some(call) = active_call {
@@ -1329,12 +1316,12 @@ impl BifrostApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if notifications.is_empty() {
-                card_frame().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("No mirrored notifications yet.").color(TEXT_MUTED),
-                    );
-                });
+                empty_state_card(
+                    ui,
+                    "◉",
+                    "No mirrored notifications",
+                    "Notifications from your paired Android devices will appear here in real time.",
+                );
                 return;
             }
 
@@ -1388,8 +1375,12 @@ impl BifrostApp {
     // View 6: Settings & QR Pairing
     // =========================================================================
     fn render_settings_and_qr(&mut self, ui: &mut egui::Ui, listen_addr: Option<&str>) {
-        ui.heading(RichText::new("Settings & QR Pairing").color(TEXT_PRIMARY).strong());
-        ui.add_space(8.0);
+        page_header(
+            ui,
+            "Settings & QR Pairing",
+            "Pair Android devices in one scan and configure desktop sync preferences.",
+            |_| {},
+        );
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // QR Pairing Card
@@ -1572,18 +1563,19 @@ impl eframe::App for BifrostApp {
             .frame(
                 Frame::none()
                     .fill(BG_WINDOW)
-                    .inner_margin(Margin::symmetric(20.0, 16.0)),
+                    .inner_margin(Margin::symmetric(24.0, 20.0)),
             )
             .show(ctx, |ui| {
                 if let Some(banner) = &status_banner {
                     Frame::none()
                         .fill(BG_CARD_ALT)
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
                             ui.label(RichText::new(banner).size(12.0).color(ACCENT_AMBER));
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 }
 
                 match self.active_tab {
@@ -1618,25 +1610,12 @@ impl eframe::App for BifrostApp {
                     }
                 }
             });
+
+        // Gentle 1 Hz housekeeping tick ONLY while the window is visible (0 Hz when hidden to tray).
+        if self.window_visible {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
-}
-
-fn card_frame() -> Frame {
-    Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(12.0))
-}
-
-fn pill_badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
-    Frame::none()
-        .fill(fill)
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(7.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
-        });
 }
 
 fn paint_qr_code(ui: &mut egui::Ui, code: &QrCode, target_px: f32) {
@@ -1648,7 +1627,7 @@ fn paint_qr_code(ui: &mut egui::Ui, code: &QrCode, target_px: f32) {
 
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(total_px), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(6.0), Color32::WHITE);
+    painter.rect_filled(rect, Rounding::same(10.0), Color32::WHITE);
 
     for y in 0..width {
         for x in 0..width {
@@ -1678,21 +1657,8 @@ fn update_video_texture(
     }
 }
 
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_WINDOW;
-    visuals.window_fill = BG_WINDOW;
-    visuals.extreme_bg_color = Color32::from_rgb(12, 14, 19);
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_fill = BG_CARD_ALT;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 78);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.selection.bg_fill = Color32::from_rgb(37, 74, 138);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    ctx.set_visuals(visuals);
-}
-
-/// Runs the native `eframe`/`egui` GUI on the main thread.
+/// Runs the native `eframe`/`egui` GUI on the main thread using the `wgpu` backend
+/// (DX12 on Windows, Vulkan/GL on Linux) with `PresentMode::AutoVsync` (`Fifo`).
 pub fn run_gui(
     shared: SharedState,
     action_tx: mpsc::UnboundedSender<UiAction>,
@@ -1700,12 +1666,23 @@ pub fn run_gui(
 ) -> Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Bifrost Desktop")
-        .with_inner_size([1040.0, 680.0])
-        .with_min_inner_size([780.0, 520.0])
+        .with_inner_size([1060.0, 690.0])
+        .with_min_inner_size([800.0, 520.0])
         .with_visible(!start_minimized);
+
+    #[cfg(target_os = "windows")]
+    let supported_backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+    #[cfg(not(target_os = "windows"))]
+    let supported_backends = eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
 
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends,
+            present_mode: eframe::wgpu::PresentMode::AutoVsync,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

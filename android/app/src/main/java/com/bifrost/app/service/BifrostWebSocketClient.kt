@@ -81,10 +81,11 @@ class BifrostWebSocketClient(
         private const val TAG = "BifrostWS"
         private const val INITIAL_BACKOFF_MS = 250L
         private const val MAX_BACKOFF_MS = 5_000L
-        private const val HEARTBEAT_SCREEN_ON_MS = 15_000L
+        private const val HEARTBEAT_SCREEN_ON_MS = 20_000L
         private const val HEARTBEAT_SCREEN_OFF_MS = 60_000L
-        private const val PONG_TIMEOUT_MS = 5_000L
+        private const val PONG_TIMEOUT_MS = 15_000L
         private const val TAILSCALE_STAGGER_MS = 300L
+        private const val NETWORK_DEBOUNCE_MS = 1_500L
         private const val MAX_SEEN_MSG_IDS = 4_096
         private const val MAX_SEND_QUEUE_BYTES = 4L * 1024L * 1024L
         private const val MAX_VIDEO_QUEUE_BYTES = 1L * 1024L * 1024L
@@ -128,6 +129,7 @@ class BifrostWebSocketClient(
     )
 
     private data class ActiveSession(
+        val connGen: Long,
         val ws: WebSocket,
         val cipher: FrameCipher,
         val endpoint: String,
@@ -176,9 +178,14 @@ class BifrostWebSocketClient(
 
     private var connectionLoopJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var networkDebounceJob: Job? = null
     private val pingSeq = AtomicLong(0L)
+    private val socketGenSeq = AtomicLong(0L)
     private val reconnectCounter = AtomicInteger(0)
     private val hasConnectedOnce = AtomicInteger(0)
+
+    @Volatile
+    private var activeSocketGen: Long = 0L
 
     @Volatile
     private var screenOn: Boolean = true
@@ -266,7 +273,7 @@ class BifrostWebSocketClient(
                     try {
                         session.sessionClosed.await()
                     } finally {
-                        cleanupSession(session.ws)
+                        cleanupSession(session.ws, session.connGen)
                     }
                     val durationMs = System.currentTimeMillis() - sessionStartMs
                     backoffMs = if (durationMs > 5_000L) {
@@ -279,7 +286,10 @@ class BifrostWebSocketClient(
                 }
 
                 if (isActive) {
-                    callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
+                    // Only report Disconnected when no newer socket generation is active.
+                    if (activeSocketGen == 0L) {
+                        callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
+                    }
                     // If network changed while connecting/disconnecting, retry immediately.
                     if (networkEpoch.get() != epochBefore && networkAvailable.value) {
                         backoffMs = INITIAL_BACKOFF_MS
@@ -296,9 +306,12 @@ class BifrostWebSocketClient(
         connectionLoopJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        networkDebounceJob?.cancel()
+        networkDebounceJob = null
         pendingPongDeferred?.cancel()
         pendingPongDeferred = null
         val wsToClose = synchronized(txLock) {
+            activeSocketGen = 0L
             handshakeComplete = false
             activeCipher = null
             currentRttMs = null
@@ -407,11 +420,21 @@ class BifrostWebSocketClient(
         if (!screenOn && reason == "onCapabilitiesChanged") {
             return
         }
-        if (reason == "wifi_upgrade") {
-            Log.i(TAG, "Network upgraded to Wi-Fi; re-evaluating LAN endpoint")
-            forceDropConnection()
-        } else if (!networkAvailable.value) {
-            forceDropConnection()
+        // Debounce rapid Android NetworkCallback bursts by 1.5s before touching an active socket.
+        networkDebounceJob?.cancel()
+        networkDebounceJob = scope.launch(Dispatchers.IO) {
+            delay(NETWORK_DEBOUNCE_MS)
+            val availableNow = checkNetworkNow()
+            networkAvailable.value = availableNow
+            if (!availableNow) {
+                forceDropConnection()
+            } else if (reason == "wifi_upgrade" &&
+                currentTransportKind != TransportKind.LAN &&
+                configuredEndpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
+            ) {
+                Log.i(TAG, "Network stabilized on Wi-Fi; upgrading from ${currentTransportKind.wireName} to LAN")
+                forceDropConnection()
+            }
         }
     }
 
@@ -431,9 +454,12 @@ class BifrostWebSocketClient(
         pairingKey: String,
     ): ActiveSession? {
         val hasLan = endpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
-        callbacks.onConnectionStateChanged(ConnectionState.Connecting(endpoints.first()))
+        if (activeSocketGen == 0L) {
+            callbacks.onConnectionStateChanged(ConnectionState.Connecting(endpoints.first()))
+        }
 
         val winner = CompletableDeferred<ActiveSession?>()
+        val raceClaimed = AtomicBoolean(false)
         val pendingCount = AtomicInteger(endpoints.size)
         val attemptJobs = mutableListOf<Job>()
         val openedSockets = mutableListOf<WebSocket>()
@@ -451,20 +477,26 @@ class BifrostWebSocketClient(
                 if (staggerMs > 0L) {
                     delay(staggerMs)
                 }
-                if (winner.isCompleted || !isActive) {
+                if (raceClaimed.get() || winner.isCompleted || !isActive) {
                     if (pendingCount.decrementAndGet() == 0 && !winner.isCompleted) {
                         winner.complete(null)
                     }
                     return@launch
                 }
 
-                val candidate = attemptHandshake(endpoint, pairingKey, transportKind) { ws ->
-                    synchronized(socketsLock) { openedSockets.add(ws) }
-                }
+                val candidate = attemptHandshake(
+                    endpoint = endpoint,
+                    pairingKey = pairingKey,
+                    transportKind = transportKind,
+                    raceClaimed = raceClaimed,
+                    onSocketCreated = { ws ->
+                        synchronized(socketsLock) { openedSockets.add(ws) }
+                    },
+                )
 
                 if (candidate != null) {
                     if (winner.complete(candidate)) {
-                        // We won the race; close any other in-flight sockets.
+                        // Immediately close/cancel every sibling in-flight probe socket.
                         synchronized(socketsLock) {
                             openedSockets.forEach { other ->
                                 if (other !== candidate.ws) {
@@ -495,13 +527,19 @@ class BifrostWebSocketClient(
         }
 
         if (won != null) {
-            synchronized(txLock) {
+            val previousWs = synchronized(txLock) {
+                val prev = activeWebSocket
+                activeSocketGen = won.connGen
                 activeWebSocket = won.ws
                 activeCipher = won.cipher
                 currentTransportKind = won.transportKind
                 currentRttMs = null
                 lastRxActivityMs = System.currentTimeMillis()
                 handshakeComplete = true
+                prev
+            }
+            if (previousWs != null && previousWs !== won.ws) {
+                runCatching { previousWs.close(1000, "Superseded by newer session") }
             }
 
             callbacks.onConnectionStateChanged(
@@ -512,7 +550,7 @@ class BifrostWebSocketClient(
             // Flush bounded outbound replay buffer, then trigger state reconciliation.
             flushReplayBuffer()
             sendStateSyncRequest()
-            startAdaptiveHeartbeat(won.ws)
+            startAdaptiveHeartbeat(won.ws, won.connGen)
         }
 
         return won
@@ -522,8 +560,10 @@ class BifrostWebSocketClient(
         endpoint: String,
         pairingKey: String,
         transportKind: TransportKind,
+        raceClaimed: AtomicBoolean,
         onSocketCreated: (WebSocket) -> Unit,
     ): ActiveSession? {
+        val connGen = socketGenSeq.incrementAndGet()
         val localDeviceId = callbacks.localDeviceId()
         val psk = BifrostCrypto.derivePsk(pairingKey)
         val clientPriv = BifrostCrypto.generateX25519PrivateKey()
@@ -545,6 +585,11 @@ class BifrostWebSocketClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (raceClaimed.get()) {
+                    webSocket.close(1000, "Race already won")
+                    handshakeResult.complete(null)
+                    return
+                }
                 val hello = HandshakeMessage.Hello(
                     version = BifrostConstants.PROTOCOL_VERSION,
                     clientDeviceId = localDeviceId,
@@ -617,6 +662,14 @@ class BifrostWebSocketClient(
                         return
                     }
 
+                    // Atomically claim the dual-path race BEFORE sending AuthConfirm so two
+                    // overlapping probes (LAN + Tailscale) never authenticate the same device_id.
+                    if (!raceClaimed.compareAndSet(false, true)) {
+                        webSocket.close(1000, "Race already won")
+                        handshakeResult.complete(null)
+                        return
+                    }
+
                     val clientTag = BifrostCrypto.computeAuthTag(
                         authKey = keys.authKey,
                         label = BifrostCrypto.CLIENT_CONFIRM_LABEL,
@@ -637,6 +690,7 @@ class BifrostWebSocketClient(
 
                     handshakeResult.complete(
                         ActiveSession(
+                            connGen = connGen,
                             ws = webSocket,
                             cipher = cipher,
                             endpoint = endpoint,
@@ -660,7 +714,7 @@ class BifrostWebSocketClient(
                     )
                     return
                 }
-                if (activeWebSocket !== webSocket) {
+                if (activeSocketGen != connGen || activeWebSocket !== webSocket) {
                     return
                 }
                 if (bytes.size > BifrostConstants.MAX_FRAME_BYTES) {
@@ -719,15 +773,24 @@ class BifrostWebSocketClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                cleanupSession(webSocket)
                 handshakeResult.complete(null)
+                // Ignore superseded socket generations so stale probes never flip UI state.
+                if (activeSocketGen != 0L && activeSocketGen != connGen) {
+                    sessionClosed.complete(false)
+                    return
+                }
+                cleanupSession(webSocket, connGen)
                 sessionClosed.complete(localHandshakeDone.get())
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "WebSocket failure on $endpoint: ${t.message}")
-                cleanupSession(webSocket)
                 handshakeResult.complete(null)
+                if (activeSocketGen != 0L && activeSocketGen != connGen) {
+                    sessionClosed.complete(false)
+                    return
+                }
+                Log.w(TAG, "WebSocket failure on $endpoint (gen=$connGen): ${t.message}")
+                cleanupSession(webSocket, connGen)
                 sessionClosed.complete(false)
             }
         }
@@ -787,12 +850,12 @@ class BifrostWebSocketClient(
         callbacks.onControlEnvelope(envelope)
     }
 
-    private fun startAdaptiveHeartbeat(ws: WebSocket) {
+    private fun startAdaptiveHeartbeat(ws: WebSocket, connGen: Long) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.IO) {
             // Send an initial quick Ping shortly after connect to measure RTT immediately.
             delay(500L)
-            while (isActive && activeWebSocket === ws && handshakeComplete) {
+            while (isActive && activeSocketGen == connGen && activeWebSocket === ws && handshakeComplete) {
                 val pingSentAt = System.currentTimeMillis()
                 val seq = pingSeq.incrementAndGet()
                 val pongWaiter = CompletableDeferred<Long>()
@@ -884,13 +947,14 @@ class BifrostWebSocketClient(
         return (baseMs + jitter).coerceAtLeast(100L)
     }
 
-    private fun cleanupSession(ws: WebSocket) {
+    private fun cleanupSession(ws: WebSocket, connGen: Long) {
         synchronized(txLock) {
-            if (activeWebSocket === ws) {
+            if (activeSocketGen == connGen && activeWebSocket === ws) {
                 heartbeatJob?.cancel()
                 heartbeatJob = null
                 pendingPongDeferred?.cancel()
                 pendingPongDeferred = null
+                activeSocketGen = 0L
                 handshakeComplete = false
                 activeCipher = null
                 activeWebSocket = null

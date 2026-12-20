@@ -141,8 +141,10 @@ pub struct AppSharedState {
     pub last_opened_url: Option<String>,
     pub status_banner: Option<String>,
 
+    pub gui_visible: bool,
     pub gui_toggle_requested: bool,
     pub gui_quit_requested: bool,
+    pub last_progress_repaint: Option<Instant>,
     pub egui_ctx: Option<egui::Context>,
 }
 
@@ -171,13 +173,25 @@ impl AppSharedState {
             ring_active: false,
             last_opened_url: None,
             status_banner: None,
+            gui_visible: false,
             gui_toggle_requested: false,
             gui_quit_requested: false,
+            last_progress_repaint: None,
             egui_ctx: None,
         }
     }
 
+    /// Requests a UI repaint only when the GUI viewport is currently visible.
     pub fn request_repaint(&self) {
+        if self.gui_visible {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Unconditionally wakes the GUI event loop (used for tray toggle / quit lifecycle signals).
+    pub fn request_lifecycle_wake(&self) {
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
@@ -252,7 +266,15 @@ impl AppSharedState {
         entry.total_bytes = total_bytes;
         let elapsed = entry.started_at.elapsed().as_secs_f64().max(0.05);
         entry.speed_mbps = (received_bytes as f64) / (1024.0 * 1024.0) / elapsed;
-        self.request_repaint();
+        let now = Instant::now();
+        let should_repaint = self
+            .last_progress_repaint
+            .map(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(80))
+            .unwrap_or(true);
+        if should_repaint {
+            self.last_progress_repaint = Some(now);
+            self.request_repaint();
+        }
     }
 
     pub fn complete_transfer(
