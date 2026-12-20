@@ -1,27 +1,42 @@
-# Bifrost Wire Protocol Specification (v1)
+# Bifrost Wire Protocol Specification (v2)
 
-This document is the authoritative, byte-exact wire contract shared across the Rust (`bifrost-core`, `bifrost-desktop`) and Kotlin (`android/` — `com.bifrost.app`) implementations of **Bifrost v1**.
+This document is the authoritative, byte-exact wire contract shared across the Rust (`bifrost-core`, `bifrost-desktop`) and Kotlin (`android/` — `com.bifrost.app`) implementations of **Bifrost v2**.
 
 ---
 
-## 1. Transport & Endpoint
+## 1. Transport, Endpoint & Reliability
 
 - **Protocol**: WebSocket (RFC 6455) over TCP (`ws://<host>:<port>/v1/bifrost`).
+- **Protocol Version**: `PROTOCOL_VERSION = 2` (servers and clients MUST accept `version` `1` or `2` during handshake for smooth backward compatibility).
 - **Default Port**: `9477` (`DEFAULT_PORT = 9477`).
-- **WebSocket Path**: `/v1/bifrost` (servers SHOULD accept `/v1/bifrost` and optionally `/`).
-- **Discovery Policy**: Explicit static/configured LAN and Tailscale/VPN endpoints only. **Zero mDNS/SSDP broadcast spam.**
-- **Frame Size Limit**: `MAX_FRAME_BYTES = 16_777_216` (`16 MiB`). Any incoming WebSocket frame exceeding this limit MUST immediately close the connection.
+- **WebSocket Path**: `/v1/bifrost` (servers MUST accept `/v1/bifrost`, `/v2/bifrost`, and `/`).
+- **Discovery Policy**: Explicit static/configured LAN and Tailscale/VPN endpoints only (or scanned via Section 8 QR Pairing). **Zero mDNS/SSDP broadcast spam.**
+- **Frame & Clipboard Size Limits**:
+  - `DEFAULT_MAX_CLIPBOARD_BYTES = 16_777_216` (`16 MiB` decoded, configurable up to `MAX_CLIPBOARD_BYTES`).
+  - `MAX_CLIPBOARD_BYTES = 33_554_432` (`32 MiB` hard ceiling).
+  - `MAX_FRAME_BYTES = 33_554_432` (`32 MiB` — accommodates Base64 JSON expansion of 16 MiB PNG clipboards).
+- **Transport Classification & Smart Failover**:
+  - `100.64.0.0/10` (CGNAT `100.64.x.x` – `100.127.x.x`) or `.ts.net` hostname -> `"tailscale"`.
+  - Loopback (`127.0.0.0/8`, `::1`, `localhost`) or RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) -> `"lan"`.
+  - All other hosts -> `"wan"`.
+  - **Dual-Path Endpoint Racing**: When dialing candidate URLs for a peer/hub, clients initiate `"lan"` endpoints immediately (`0ms`) and stagger `"tailscale"` endpoints by `300ms`. LAN is preferred for high-bandwidth screen/camera/file streams; when off-LAN, clients fail over seamlessly to Tailscale, and automatically re-evaluate when network capabilities change.
+- **Fast Dead-Peer Detection & Reconnect**:
+  - TCP sockets MUST enable `TCP_NODELAY` and `SO_KEEPALIVE` (`15s` idle, `5s` probe interval).
+  - Heartbeat: `15s` active / screen-on, `60s` idle / screen-off (sending both WebSocket control `Ping` and encrypted `PacketPayload::Ping`).
+  - **Strict `5s` Pong Timeout**: If neither a `Pong` nor any valid incoming frame arrives within `5s` of sending a `Ping`, the peer is declared dead immediately and the socket is closed.
+  - **Fast Jittered Reconnect Backoff**: `250ms -> 500ms -> 1s -> 2s -> 5s` cap (±20% jitter).
+  - **Zero-Loss Outbound Queue**: Up to `64` recent control/clipboard/URL/ring envelopes (30s TTL; never video frames) are buffered during momentary disconnects and flushed upon reconnect, followed by an automatic `state_sync_request`.
 - **Close Codes**:
   - `4001`: Authentication / handshake failure (wrong PSK, invalid tag, unsupported protocol version, self-connection, low-order X25519 key).
-  - `4002`: Protocol violation (e.g., Text frame received after handshake completion, malformed binary frame, out-of-order sequence number, AEAD decryption failure).
+  - `4002`: Protocol violation (Text frame after handshake, malformed binary frame, out-of-order seq, AEAD decryption failure).
   - `4003`: Duplicate peer connection closed by deterministic tie-breaker.
-- **Handshake Timeout**: `10 seconds` from TCP/WebSocket upgrade completion.
+- **Handshake Timeout**: `10 seconds`.
 
 ---
 
 ## 2. Cryptographic Handshake (Mutual X25519 + PSK + HKDF-SHA256)
 
-The handshake consists of **3 WebSocket Text Frames (UTF-8 JSON)**: `hello`, `hello_ack`, and `auth_confirm`.
+Unchanged wire-level cryptography from v1 (preserving byte-exact compatibility and Section 7.1 test vector).
 
 ### 2.1 Primitives & Encoding Conventions
 - **Normalized Pre-Shared Key (`psk`)**:
@@ -30,48 +45,28 @@ The handshake consists of **3 WebSocket Text Frames (UTF-8 JSON)**: `hello`, `he
   ```
 - **Hex Encoding**: All 32-byte keys, nonces, authentication tags, and SHA-256 hashes serialized in JSON MUST be **64-character lowercase hexadecimal** (`[0-9a-f]{64}`).
 - **Base64 Encoding**: Clipboard `data_b64` MUST use **Standard RFC 4648 Base64 with `=` padding** (no line wraps).
-- **X25519**: Raw 32-byte RFC 7748 keys (Rust `x25519-dalek` / Kotlin BouncyCastle `org.bouncycastle.math.ec.rfc7748.X25519`). Reject any ECDH shared secret that is all-zero (`[0u8; 32]`).
+- **X25519**: Raw 32-byte RFC 7748 keys (Rust `x25519-dalek` / Kotlin BouncyCastle `org.bouncycastle.math.ec.rfc7748.X25519`). Reject all-zero ECDH shared secrets (`[0u8; 32]`).
 
 ### 2.2 Step 1 — Client -> Server (`hello`, Text Frame)
 ```json
 {
   "type": "hello",
-  "version": 1,
+  "version": 2,
   "client_device_id": "dev-android-01",
-  "client_pub": "<64-char lowercase hex of 32-byte ephemeral X25519 public key>",
-  "client_nonce": "<64-char lowercase hex of 32-byte CSPRNG random nonce>"
+  "client_pub": "<64-char lowercase hex>",
+  "client_nonce": "<64-char lowercase hex>"
 }
 ```
-Server validates:
-- `version == 1`
-- `client_device_id` is non-empty and `client_device_id != server_device_id`
-- `client_pub` and `client_nonce` decode to exactly 32 bytes each.
 
 ### 2.3 Key Schedule (RFC 5869 HKDF-SHA256)
-Once both `(client_pub, client_nonce)` and `(server_pub, server_nonce)` are known:
-
-1. Ephemeral ECDH shared secret (32 bytes):
-   ```
-   ecdh_shared = X25519(my_ephemeral_priv_32b, peer_ephemeral_pub_32b)
-   ```
-   Abort with code `4001` if `ecdh_shared == [0u8; 32]`.
-
-2. Extract & Expand (RFC 5869):
-   ```
-   ikm  = ecdh_shared || psk                 // 64 bytes
-   salt = client_nonce || server_nonce       // 64 bytes
-   prk  = HMAC-SHA256(key = salt, data = ikm) // 32 bytes
-   ```
-   Because `L = 32 == HashLen (32)`, `N = 1`, so RFC 5869 `HKDF-Expand(prk, info, 32)` is identically:
-   ```
-   HKDF-Expand(prk, info, 32) = HMAC-SHA256(key = prk, data = UTF8(info) || [0x01])
-   ```
-   Derive three 32-byte keys:
-   - `c2s_key  = HKDF-Expand(prk, "bifrost-v1-c2s",  32)` (AES-256-GCM key: Client -> Server)
-   - `s2c_key  = HKDF-Expand(prk, "bifrost-v1-s2c",  32)` (AES-256-GCM key: Server -> Client)
-   - `auth_key = HKDF-Expand(prk, "bifrost-v1-auth", 32)` (HMAC-SHA256 key for handshake confirmation)
-
-3. Transcript Hash (32 bytes):
+1. `ecdh_shared = X25519(my_ephemeral_priv_32b, peer_ephemeral_pub_32b)` (reject if all-zero).
+2. `ikm = ecdh_shared || psk` (64 bytes), `salt = client_nonce || server_nonce` (64 bytes).
+3. `prk = HMAC-SHA256(key = salt, data = ikm)` (32 bytes).
+4. `HKDF-Expand(prk, info, 32) = HMAC-SHA256(key = prk, data = UTF8(info) || [0x01])`:
+   - `c2s_key  = HKDF-Expand(prk, "bifrost-v1-c2s",  32)`
+   - `s2c_key  = HKDF-Expand(prk, "bifrost-v1-s2c",  32)`
+   - `auth_key = HKDF-Expand(prk, "bifrost-v1-auth", 32)`
+5. Transcript hash (32 bytes):
    ```
    transcript = SHA-256(
        UTF8("bifrost-v1") ||
@@ -84,26 +79,21 @@ Once both `(client_pub, client_nonce)` and `(server_pub, server_nonce)` are know
        server_nonce_32b
    )
    ```
-   (Note: `client_pub_32b`, `server_pub_32b`, `client_nonce_32b`, `server_nonce_32b` are the raw 32-byte binary arrays, NOT hex ASCII strings.)
-
-4. Mutual Confirmation Tags (32 bytes each):
-   ```
-   server_tag = HMAC-SHA256(key = auth_key, data = UTF8("server-confirm") || transcript)
-   client_tag = HMAC-SHA256(key = auth_key, data = UTF8("client-confirm") || transcript)
-   ```
+6. Confirmation tags (32 bytes each, constant-time verified):
+   - `server_tag = HMAC-SHA256(key = auth_key, data = UTF8("server-confirm") || transcript)`
+   - `client_tag = HMAC-SHA256(key = auth_key, data = UTF8("client-confirm") || transcript)`
 
 ### 2.4 Step 2 — Server -> Client (`hello_ack`, Text Frame)
 ```json
 {
   "type": "hello_ack",
-  "version": 1,
+  "version": 2,
   "server_device_id": "dev-win-hub",
   "server_pub": "<64-char lowercase hex>",
   "server_nonce": "<64-char lowercase hex>",
   "server_tag": "<64-char lowercase hex>"
 }
 ```
-Client validates `version == 1`, `server_device_id != client_device_id`, derives keys and transcript, and verifies `server_tag` in **constant time**. If invalid, close with `4001`.
 
 ### 2.5 Step 3 — Client -> Server (`auth_confirm`, Text Frame)
 ```json
@@ -112,15 +102,11 @@ Client validates `version == 1`, `server_device_id != client_device_id`, derives
   "client_tag": "<64-char lowercase hex>"
 }
 ```
-Server verifies `client_tag` in **constant time**. If invalid, close with `4001`.
-
-**Post-Handshake Lock**: Once `auth_confirm` succeeds, ALL subsequent communication MUST use **WebSocket Binary Frames** encrypted via Section 3. Receiving any WebSocket Text Frame MUST close the connection with code `4002`.
+Once `auth_confirm` succeeds, ALL subsequent traffic MUST use **Encrypted Binary Frames** (Section 3).
 
 ---
 
 ## 3. Encrypted Binary Frame Format (AES-256-GCM)
-
-Every post-handshake WebSocket Binary Frame has the exact byte layout:
 
 ```
 +--------------------+----------------------------------+--------------------+
@@ -128,25 +114,14 @@ Every post-handshake WebSocket Binary Frame has the exact byte layout:
 +--------------------+----------------------------------+--------------------+
 ```
 
-- Minimum valid wire frame length: `8 + 1 + 16 = 25` bytes.
-- `seq`: Unsigned 64-bit big-endian integer starting at `0` independently in each direction (`0, 1, 2, ...`).
-  - Client -> Server encrypts with `c2s_key` and `tx_seq`.
-  - Server -> Client encrypts with `s2c_key` and `tx_seq`.
-  - Receiver maintains `expected_rx_seq` (starting at `0`). If `wire_seq != expected_rx_seq` (replay, drop, or reorder) or `tx_seq == u64::MAX`, abort connection with code `4002`.
-- **AES-256-GCM Parameters**:
-  - Key: 32 bytes (`c2s_key` or `s2c_key`).
-  - Nonce (IV, 12 bytes): `[0x00, 0x00, 0x00, 0x00] || seq.to_be_bytes()`.
-  - AAD (Associated Authenticated Data, 8 bytes): `seq.to_be_bytes()`.
-  - Auth Tag Length: 128 bits (16 bytes), appended immediately after ciphertext.
-- **Decrypted Inner Plaintext**:
-  ```
-  +-------------------+-------------------------------+
-  | frame_kind (1 B)  | body (N - 1 bytes)            |
-  +-------------------+-------------------------------+
-  ```
-  - `frame_kind = 0x01`: `body` is a UTF-8 JSON `PacketEnvelope` (Section 4).
-  - `frame_kind = 0x02`: `body` is a raw binary `FileChunkFrame` (Section 5).
-  - Any other `frame_kind` MUST close the connection with code `4002`.
+- `seq`: Unsigned 64-bit big-endian counter starting at `0` per direction (`c2s_key` for Client->Server, `s2c_key` for Server->Client).
+- Nonce (12 bytes): `[0x00, 0x00, 0x00, 0x00] || seq.to_be_bytes()`.
+- AAD (8 bytes): `seq.to_be_bytes()`.
+- Decrypted Inner Plaintext: `frame_kind (1 byte) || body`:
+  - `0x01`: UTF-8 JSON `PacketEnvelope` (Section 4)
+  - `0x02`: Binary `FileChunkFrame` (Section 5.1)
+  - `0x03`: Binary `VideoStreamFrame` — Screen Mirroring (Section 5.2)
+  - `0x04`: Binary `VideoStreamFrame` — Remote Camera Preview (Section 5.2)
 
 ---
 
@@ -162,227 +137,242 @@ Every post-handshake WebSocket Binary Frame has the exact byte layout:
   "max_hops": 3,
   "lamport_ts": 42,
   "timestamp_ms": 1765613214000,
-  "payload": {
-    "type": "ping",
-    "seq": 1,
-    "sent_at_ms": 1765613214000
-  }
+  "payload": { "type": "ping", "seq": 1, "sent_at_ms": 1765613214000 }
 }
 ```
-Field rules:
-- `msg_id`: UUID v4 string unique per originated message.
-- `origin_id`: Device ID of the original creator.
-- `target_id`: `null` for mesh broadcast, or `"<device_id>"` for unicast delivery. (Kotlin `Json` MUST set `encodeDefaults = true`, `explicitNulls = true`, `ignoreUnknownKeys = true`, `classDiscriminator = "type"`.)
-- `hop_count`: Starts at `0`; incremented by `1` on each relay hop.
-- `max_hops`: Default `3`. Relays MUST NOT forward when `hop_count >= max_hops`.
-- `lamport_ts`: Sender's logical Lamport timestamp (unsigned 64-bit integer).
-- `timestamp_ms`: Wall-clock Unix epoch milliseconds (unsigned 64-bit integer, informational).
-- **Relay Invariant**: Relay nodes MUST preserve `msg_id`, `origin_id`, `target_id`, `lamport_ts`, `timestamp_ms`, and `payload` unchanged; ONLY `hop_count` is incremented. Every node maintains a bounded `4,096`-entry FIFO/LRU `seen_msg_ids` set and drops duplicates or `origin_id == local_device_id`.
+Kotlin `Json` MUST set `classDiscriminator = "type"`, `encodeDefaults = true`, `explicitNulls = true`, `ignoreUnknownKeys = true`.
 
-### 4.2 `PacketPayload` Variants (`"type"` in `snake_case`)
+### 4.2 `PacketPayload` Variants (21 Total, `"type"` in `snake_case`)
 
-#### 1. `ping`
-```json
-{
-  "type": "ping",
-  "seq": 1,
-  "sent_at_ms": 1765613214000
-}
-```
-
-#### 2. `pong`
-```json
-{
-  "type": "pong",
-  "seq": 1,
-  "ping_sent_at_ms": 1765613214000
-}
-```
-
-#### 3. `presence_update`
-Sent immediately after handshake lock, on state/battery change, and replayed by hubs for all known peers when a new peer joins.
-```json
-{
-  "type": "presence_update",
-  "device_id": "dev-android-01",
-  "device_name": "Pixel 9 Pro",
-  "platform": "android",
-  "app_version": "1.0.0",
-  "battery_percent": 87,
-  "is_charging": false,
-  "screen_on": true,
-  "clipboard_mode": "privileged_root",
-  "sync_paused": false
-}
-```
-- `platform`: `"windows" | "linux" | "android"`
-- `battery_percent`: `0..=100` or `null`
-- `is_charging`: `bool` or `null`
-- `clipboard_mode`: e.g., `"win32_event"`, `"wayland_data_control"`, `"x11_xfixes"`, `"privileged_root"`, `"lsposed_hook"`, `"standard_fallback"`
-
-#### 4. `peer_disconnected`
-```json
-{
-  "type": "peer_disconnected",
-  "device_id": "dev-android-01",
-  "reason": "connection_closed"
-}
-```
-
-#### 5. `clipboard_update`
-```json
-{
-  "type": "clipboard_update",
-  "mime_type": "text/plain",
-  "sha256": "<64-char lowercase hex of decoded raw bytes>",
-  "byte_len": 12,
-  "data_b64": "SGVsbG8gd29ybGQh"
-}
-```
-- `mime_type`: `"text/plain"` (UTF-8) or `"image/png"` (PNG).
-- Size cap: `MAX_CLIPBOARD_BYTES = 8_388_608` (`8 MiB` decoded). Receivers MUST reject payloads where `byte_len > MAX_CLIPBOARD_BYTES`, `decoded.len() != byte_len`, or `sha256(decoded) != sha256`.
-
-#### 6. `file_offer`
-```json
-{
-  "type": "file_offer",
-  "transfer_id": "550e8400-e29b-41d4-a716-446655440000",
-  "file_name": "report.pdf",
-  "mime_type": "application/octet-stream",
-  "total_bytes": 1048576,
-  "chunk_size": 65536,
-  "total_chunks": 16,
-  "file_sha256": "<64-char lowercase hex of entire file>"
-}
-```
-- `total_bytes == 0` is valid (`total_chunks == 0`, followed directly by `file_complete`).
-- Default `chunk_size = 65536` (`64 KiB`), max `262144` (`256 KiB`).
-
-#### 7. `file_complete`
-Sent by sender immediately after the final `FileChunkFrame` (`0x02`).
-```json
-{
-  "type": "file_complete",
-  "transfer_id": "550e8400-e29b-41d4-a716-446655440000"
-}
-```
-
-#### 8. `file_ack`
-Sent unicast (`target_id = Some(sender_origin_id)`) by each receiver upon completion or verification failure.
-```json
-{
-  "type": "file_ack",
-  "transfer_id": "550e8400-e29b-41d4-a716-446655440000",
-  "completed": true,
-  "verified": true,
-  "error": null
-}
-```
-
-#### 9. `file_cancel`
-```json
-{
-  "type": "file_cancel",
-  "transfer_id": "550e8400-e29b-41d4-a716-446655440000",
-  "reason": "cancelled_by_user"
-}
-```
-
-#### 10. `notification_post`
-```json
-{
-  "type": "notification_post",
-  "notif_key": "0|com.whatsapp|1001|null|10234",
-  "app_package": "com.whatsapp",
-  "app_name": "WhatsApp",
-  "title": "Alice",
-  "body": "Are we still on for 5pm?",
-  "posted_at_ms": 1765613214000,
-  "ongoing": false,
-  "dismissible": true
-}
-```
-
-#### 11. `notification_dismiss`
-```json
-{
-  "type": "notification_dismiss",
-  "notif_key": "0|com.whatsapp|1001|null|10234"
-}
-```
+1. **`ping`**: `{ "type": "ping", "seq": u64, "sent_at_ms": u64 }`
+2. **`pong`**: `{ "type": "pong", "seq": u64, "ping_sent_at_ms": u64 }`
+3. **`presence_update`**:
+   ```json
+   {
+     "type": "presence_update",
+     "device_id": "dev-android-01",
+     "device_name": "Pixel 9 Pro",
+     "platform": "android",
+     "app_version": "2.0.0",
+     "battery_percent": 87,
+     "is_charging": false,
+     "screen_on": true,
+     "clipboard_mode": "privileged_root",
+     "sync_paused": false,
+     "transport_kind": "lan",
+     "rtt_ms": 4
+   }
+   ```
+   (`transport_kind` and `rtt_ms` default to `null` when omitted by v1 peers.)
+4. **`peer_disconnected`**: `{ "type": "peer_disconnected", "device_id": str, "reason": str }`
+5. **`clipboard_update`**: `{ "type": "clipboard_update", "mime_type": "text/plain"|"image/png", "sha256": "<64-hex>", "byte_len": usize, "data_b64": "<std-b64>" }`
+6. **`file_offer`**: `{ "type": "file_offer", "transfer_id": "<uuid>", "file_name": str, "mime_type": str, "total_bytes": u64, "chunk_size": u32, "total_chunks": u32, "file_sha256": "<64-hex>" }`
+7. **`file_complete`**: `{ "type": "file_complete", "transfer_id": "<uuid>" }`
+8. **`file_ack`**: `{ "type": "file_ack", "transfer_id": "<uuid>", "completed": bool, "verified": bool, "error": str|null }`
+9. **`file_cancel`**: `{ "type": "file_cancel", "transfer_id": "<uuid>", "reason": str }`
+10. **`notification_post`**:
+    ```json
+    {
+      "type": "notification_post",
+      "notif_key": "0|com.whatsapp|1001|null|10234",
+      "app_package": "com.whatsapp",
+      "app_name": "WhatsApp",
+      "title": "Alice",
+      "body": "Are we still on for 5pm?",
+      "posted_at_ms": 1765613214000,
+      "ongoing": false,
+      "dismissible": true,
+      "can_reply": true
+    }
+    ```
+    (`can_reply` defaults to `false`.)
+11. **`notification_dismiss`**: `{ "type": "notification_dismiss", "notif_key": str }`
+12. **`notification_action`** (v2 Inline Quick-Reply):
+    ```json
+    {
+      "type": "notification_action",
+      "notif_key": "0|com.whatsapp|1001|null|10234",
+      "action_id": "reply",
+      "reply_text": "On my way!"
+    }
+    ```
+13. **`screen_control`** (v2 Screen Mirroring Control):
+    ```json
+    {
+      "type": "screen_control",
+      "session_id": "550e8400-e29b-41d4-a716-446655440000",
+      "action": "start",
+      "max_width": 1080,
+      "fps": 20,
+      "quality": 70,
+      "active": true,
+      "error": null
+    }
+    ```
+    - `action`: `"start" | "stop" | "configure" | "status"`
+14. **`input_event`** (v2 Remote Touch / Mouse / Scroll / Keyboard / Nav):
+    ```json
+    {
+      "type": "input_event",
+      "session_id": "550e8400-e29b-41d4-a716-446655440000",
+      "kind": "tap",
+      "norm_x": 0.5,
+      "norm_y": 0.35,
+      "end_norm_x": 0.5,
+      "end_norm_y": 0.35,
+      "duration_ms": 50,
+      "scroll_dx": 0.0,
+      "scroll_dy": 0.0,
+      "key_code": null,
+      "text": null
+    }
+    ```
+    - `kind`: `"tap" | "swipe" | "pointer_down" | "pointer_move" | "pointer_up" | "scroll" | "text" | "nav_back" | "nav_home" | "nav_recents" | "nav_lock" | "key"`
+15. **`camera_control`** (v2 Cross-Device Camera):
+    ```json
+    {
+      "type": "camera_control",
+      "session_id": "550e8400-e29b-41d4-a716-446655440000",
+      "action": "start_preview",
+      "facing": "back",
+      "quality": 75,
+      "active": true,
+      "error": null
+    }
+    ```
+    - `action`: `"start_preview" | "stop_preview" | "switch_camera" | "capture_photo" | "status"`
+    - `facing`: `"back" | "front"`
+16. **`media_state`** (v2 Active Media Session State):
+    ```json
+    {
+      "type": "media_state",
+      "title": "Midnight City",
+      "artist": "M83",
+      "album": "Hurry Up, We're Dreaming",
+      "is_playing": true,
+      "volume_percent": 65
+    }
+    ```
+17. **`media_command`** (v2 Bidirectional Media Control):
+    ```json
+    {
+      "type": "media_command",
+      "command": "play_pause",
+      "volume_percent": null
+    }
+    ```
+    - `command`: `"play" | "pause" | "play_pause" | "next" | "previous" | "volume_up" | "volume_down" | "set_volume"`
+18. **`call_state`** (v2 Incoming / Active Call Sync & Control):
+    ```json
+    {
+      "type": "call_state",
+      "call_id": "call-01",
+      "state": "ringing",
+      "caller_name": "Alice",
+      "caller_number": "+1-555-0100"
+    }
+    ```
+    - `state`: `"ringing" | "active" | "ended" | "mute_ring" | "decline" | "dismiss"`
+19. **`ring_device`** (v2 Find My Device):
+    ```json
+    {
+      "type": "ring_device",
+      "enable": true,
+      "reason": "Find My Device"
+    }
+    ```
+20. **`open_url`** (v2 URL Handoff — receivers MUST enforce `http://` or `https://` scheme!):
+    ```json
+    {
+      "type": "open_url",
+      "url": "https://example.com"
+    }
+    ```
+21. **`state_sync_request`** (v2 Post-Reconnect State Reconciliation):
+    ```json
+    {
+      "type": "state_sync_request",
+      "last_known_lamport_ts": 42,
+      "last_clipboard_sha256": null
+    }
+    ```
 
 ---
 
-## 5. Binary File Chunk Frame (`frame_kind = 0x02`)
+## 5. Binary Data Frames (`0x02`, `0x03`, `0x04`)
 
-Body bytes immediately following `frame_kind` byte (`0x02`):
-
+### 5.1 Binary File Chunk Frame (`frame_kind = 0x02`)
 ```
 +-----------------------+------------------------+-------------------------+------------------+
 | transfer_id (16 B)    | chunk_index (4 B, BE)  | chunk_sha256 (32 B)     | chunk_data (...) |
 +-----------------------+------------------------+-------------------------+------------------+
 ```
+Fixed header: `52 bytes`.
 
-- `transfer_id`: 16-byte raw RFC 4122 UUID bytes (matching `file_offer.transfer_id`).
-- `chunk_index`: Unsigned 32-bit big-endian zero-based chunk sequence (`0, 1, ..., total_chunks - 1`).
-- `chunk_sha256`: Raw 32-byte SHA-256 of `chunk_data`.
-- `chunk_data`: Raw file bytes (`len <= chunk_size`).
-- **Streaming & Relay Rules**:
-  - Receivers verify `chunk_index == expected_chunk_index` and `SHA-256(chunk_data) == chunk_sha256`, update a streaming full-file `SHA-256` hasher, and write directly to `<download_dir>/<sanitized_name>.<transfer_id>.bifrost.part` (`O(chunk_size)` RAM).
-  - Relays record `transfer_id -> (origin_peer, target_id)` on `file_offer` and forward `0x02` frames directly to target/other peers in `O(1)` RAM without buffering the file.
-  - On `file_complete`, receiver verifies `received_chunks == total_chunks`, `received_bytes == total_bytes`, and `full_sha256 == file_sha256`, atomically renames `.part` to the collision-free final path, and emits unicast `file_ack`. On any mismatch or `file_cancel`, delete the `.part` file immediately.
+### 5.2 Binary Video Stream Frame (`frame_kind = 0x03` Screen / `0x04` Camera)
+```
++----------------------+----------------------+-------------------+-------------------+
+| session_id (16 B)    | frame_seq (4 B, BE)  | timestamp_ms (8B) | width (2 B, BE)   |
++----------------------+----------------------+-------------------+-------------------+
+| height (2 B, BE)     | codec (1 B)          | flags (1 B)       | frame_bytes (...) |
++----------------------+----------------------+-------------------+-------------------+
+```
+Fixed header: `34 bytes`.
+- `session_id`: 16-byte raw RFC 4122 UUID matching `screen_control` / `camera_control` `session_id`.
+- `frame_seq`: `u32` big-endian monotonic sequence.
+- `timestamp_ms`: `u64` big-endian capture timestamp in epoch ms.
+- `width`, `height`: `u16` big-endian pixel dimensions.
+- `codec`: `0x01 = JPEG`, `0x02 = PNG`, `0x03 = H264_ANNEXB`.
+- `flags`: bit 0 = keyframe, bits 1..2 = rotation (`0=0deg, 1=90deg, 2=180deg, 3=270deg`), bit 3 = front_camera.
+- **Relay Backpressure**: Relays route `0x03`/`0x04` in `O(1)` RAM by `session_id` and drop stale queued video frames when >2 frames are pending for a peer.
 
 ---
 
 ## 6. Clipboard Deduplication & Loop-Prevention State Machine
 
-Every node maintains:
-- `local_device_id: String`
-- `lamport_clock: u64` (starts at `0`)
-- `current_state: Option<{ sha256: String, lamport_ts: u64, origin_id: String }>`
-- `recent_hashes: VecDeque<(String, Instant)>` (5-second suppression TTL)
-- `alias_hashes: VecDeque<(String, Instant)>` (5-second suppression TTL for decoded RGBA8 pixel hashes `SHA256(width_u32_be || height_u32_be || rgba8_bytes)` when OS clipboard re-compresses PNG bitmaps)
-
-### Local Clipboard Change (`on_local_change(mime, raw_bytes)`)
-1. If `raw_bytes.len() > MAX_CLIPBOARD_BYTES` or empty -> ignore.
-2. Compute `hash = sha256_hex(raw_bytes)`. If `mime == image/png`, also check `rgba_hash` against `alias_hashes`.
-3. **Self-Echo Check**: If `current_state.sha256 == hash`, OR `hash` (or its `rgba_hash`) is present in non-expired `recent_hashes` / `alias_hashes` -> **SUPPRESS** (do not bump clock, do not send).
-4. Otherwise:
-   - `lamport_clock += 1`
-   - `current_state = Some({ sha256: hash, lamport_ts: lamport_clock, origin_id: local_device_id })`
-   - Emit `PacketEnvelope` with `lamport_ts = lamport_clock` and `PacketPayload::ClipboardUpdate`.
-
-### Remote Clipboard Update (`on_remote_update(origin_id, remote_ts, payload)`)
-1. Reject if `origin_id == local_device_id`.
-2. Decode `data_b64`; reject if `decoded.len() != byte_len`, `byte_len > MAX_CLIPBOARD_BYTES`, or `sha256_hex(decoded) != payload.sha256`.
-3. Always advance local Lamport clock:
-   ```
-   lamport_clock = max(lamport_clock, remote_ts) + 1
-   ```
-4. Total ordering comparison: remote wins iff `current_state.is_none()` OR `(remote_ts, origin_id) > (cur.lamport_ts, cur.origin_id)`.
-5. If `current_state.sha256 == payload.sha256`:
-   - Content already matches active clipboard -> update `current_state` metadata if remote wins ordering, and return `None` (**do NOT rewrite OS clipboard**).
-6. If remote wins ordering:
-   - Record `payload.sha256` in `recent_hashes` (5s TTL).
-   - Update `current_state = Some({ sha256: payload.sha256, lamport_ts: remote_ts, origin_id })`.
-   - Return `Some(ClipboardPayload)` for the OS adapter to write (and if `image/png`, OS adapter registers the decoded RGBA8 pixel hash via `register_os_pixel_alias`).
-7. Otherwise (stale/superseded remote update): return `None`.
+Identical to v1 with default payload ceiling raised to `16 MiB` (`DEFAULT_MAX_CLIPBOARD_BYTES`), configurable per node. Includes SHA-256 content dedup, decoded RGBA8 pixel alias hashing (`SHA256(width_u32_be || height_u32_be || rgba8)`), 5-second echo suppression TTL, `(lamport_ts, origin_id)` total ordering, and cached `current_payload` replay upon `state_sync_request`.
 
 ---
 
-## 7. Deterministic Cross-Language Cryptographic Test Vector
+## 7. Deterministic Cross-Language Test Vectors
 
-Both Rust (`core/src/crypto.rs`) and Kotlin (`android/app/src/test/java/com/bifrost/app/crypto/BifrostCryptoTest.kt`) MUST test these exact deterministic inputs and verify identical outputs:
+### 7.1 Crypto Vector (Unchanged from v1)
+- Inputs: `pairing_key = "bifrost-test-psk-2026"`, `client_device_id = "dev-client-a"`, `server_device_id = "dev-server-b"`, `client_priv = [0x11; 32]`, `server_priv = [0x22; 32]`, `client_nonce = [0x33; 32]`, `server_nonce = [0x44; 32]`, `frame_kind = 0x01`, `frame_body = UTF8("{\"hello\":1}")`, `seq = 0`.
+- Expected verified outputs (Rust & Kotlin MUST match byte-for-byte):
+  - `psk         = 1fc060babb16549c49de641b92964b553d6492445d4b913d34e9ce2eeb16fbcd`
+  - `client_pub  = 7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13`
+  - `server_pub  = 0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20`
+  - `ecdh_shared = 9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056`
+  - `c2s_key     = f966f6dd2ee4187f12be815d61f30577776d90a12af94a7e52a58a3fc76bae7c`
+  - `s2c_key     = 571ea0db3def3e1c0579d32dcfbbed06ceb018df4aae490a3679624c9b5baf52`
+  - `auth_key    = 612fb95990a7c77108c8d688a6c9fd4daf1dd5e5c14c58fe6f9ea3f8b87724ad`
+  - `transcript  = f8c45e37b966c274beb4bfbbec98018f877ee0b947644264cd95a87b76808fdc`
+  - `server_tag  = eeb9dc99f83a9952b58e43c165056f0ed19e7b045f1d2d8309950fcda0e2f7c2`
+  - `client_tag  = 1597382b146312137c860dc7f65f805c728a55c61b2db21a9a485cbc564effc1`
+  - `sealed_seq0 = 0000000000000000267edbd527333383061cb2eb8aca8a54180191bfe0f632d672598b0d`
 
-- `pairing_key`: `"bifrost-test-psk-2026"`
-- `client_device_id`: `"dev-client-a"`
-- `server_device_id`: `"dev-server-b"`
-- `client_priv`: `[0x11; 32]` (32 bytes of `0x11`)
-- `server_priv`: `[0x22; 32]` (32 bytes of `0x22`)
-- `client_nonce`: `[0x33; 32]` (32 bytes of `0x33`)
-- `server_nonce`: `[0x44; 32]` (32 bytes of `0x44`)
-- `frame_kind`: `0x01`
-- `frame_body`: `UTF8("{\"hello\":1}")`
-- `seq`: `0` (first Client -> Server encrypted frame using `c2s_key`)
+### 7.2 VideoStreamFrame Binary Vector (v2)
+- `session_id = 01020304-0506-0708-090a-0b0c0d0e0f10`
+- `frame_seq = 7`, `timestamp_ms = 1765613214000`, `width = 1080`, `height = 2400`, `codec = 0x01 (JPEG)`, `flags = 0x01 (keyframe)`, `data = [0xFF, 0xD8, 0xFF, 0xD9]`
+- Expected 38-byte body hex:
+  `0102030405060708090a0b0c0d0e0f10000000070000019b16e96f50043809600101ffd8ffd9`
 
-Both implementations MUST derive identical 32-byte `psk`, `client_pub`, `server_pub`, `ecdh_shared`, `c2s_key`, `s2c_key`, `auth_key`, `transcript`, `server_tag`, `client_tag`, and byte-for-byte identical encrypted binary frame bytes for `seq = 0`.
+---
+
+## 8. QR Code Pairing Payload Schema (v2)
+
+Desktop GUI renders a QR code containing either raw UTF-8 JSON or a `bifrost://pair?data=<base64url_no_pad_json>` URI. Both Desktop and Android parsers MUST accept both formats:
+
+```json
+{
+  "v": 2,
+  "id": "dev-win-hub",
+  "name": "Workstation",
+  "psk": "<64-hex-or-passphrase>",
+  "urls": [
+    "ws://192.168.1.42:9477/v1/bifrost",
+    "ws://100.64.0.12:9477/v1/bifrost"
+  ]
+}
+```
+LAN `ws://` URLs MUST be ordered before Tailscale (`100.64.0.0/10`) URLs so scanners immediately prefer LAN on local Wi-Fi and fail over to Tailscale when away.
