@@ -25,6 +25,10 @@ pub struct DesktopConfig {
     pub download_dir: PathBuf,
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u64,
+    #[serde(default = "default_max_clipboard_mb")]
+    pub max_clipboard_mb: u32,
+    #[serde(default = "default_true")]
+    pub autostart: bool,
     #[serde(default = "default_true")]
     pub enable_notifications: bool,
     #[serde(default = "default_true")]
@@ -41,6 +45,8 @@ impl Default for DesktopConfig {
             peer_urls: Vec::new(),
             download_dir: default_download_dir(),
             heartbeat_secs: default_heartbeat_secs(),
+            max_clipboard_mb: default_max_clipboard_mb(),
+            autostart: true,
             enable_notifications: true,
             enable_tray: true,
         }
@@ -77,6 +83,9 @@ impl DesktopConfig {
         if self.heartbeat_secs < 5 {
             bail!("heartbeat_secs must be at least 5 seconds");
         }
+        if self.max_clipboard_mb == 0 || self.max_clipboard_mb > 32 {
+            bail!("max_clipboard_mb must be between 1 and 32 MiB");
+        }
         let _ = self.parsed_listen_addr()?;
         for url in &self.peer_urls {
             let trimmed = url.trim();
@@ -84,6 +93,25 @@ impl DesktopConfig {
                 bail!("Invalid peer_url '{trimmed}': must start with ws:// or wss://");
             }
         }
+        Ok(())
+    }
+
+    pub fn max_clipboard_bytes(&self) -> usize {
+        (self.max_clipboard_mb.clamp(1, 32) as usize) * 1024 * 1024
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create config directory {}", parent.display())
+                })?;
+            }
+        }
+        let rendered = render_default_config_toml(self);
+        std::fs::write(path, rendered)
+            .with_context(|| format!("Failed to write configuration file to {}", path.display()))?;
         Ok(())
     }
 }
@@ -120,6 +148,10 @@ fn default_listen_addr() -> Option<String> {
 
 fn default_heartbeat_secs() -> u64 {
     60
+}
+
+fn default_max_clipboard_mb() -> u32 {
+    16
 }
 
 fn default_true() -> bool {
@@ -223,6 +255,12 @@ download_dir = {download_dir}
 # Keepalive heartbeat interval in seconds (minimum 5, default 60)
 heartbeat_secs = {heartbeat_secs}
 
+# Maximum clipboard sync payload size in MiB (1..=32, default 16)
+max_clipboard_mb = {max_clipboard_mb}
+
+# Start Bifrost automatically on user logon
+autostart = {autostart}
+
 # Enable native desktop notifications (Windows Toast / Linux D-Bus)
 enable_notifications = {enable_notifications}
 
@@ -236,6 +274,8 @@ enable_tray = {enable_tray}
         peer_lines = peer_lines,
         download_dir = toml_quote(&download_str),
         heartbeat_secs = cfg.heartbeat_secs,
+        max_clipboard_mb = cfg.max_clipboard_mb,
+        autostart = cfg.autostart,
         enable_notifications = cfg.enable_notifications,
         enable_tray = cfg.enable_tray,
     )
@@ -279,8 +319,16 @@ pub fn load_config(path: &Path) -> Result<DesktopConfig> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
-    Run { config_path: PathBuf, headless: bool },
-    InitConfig { config_path: PathBuf },
+    Run {
+        config_path: PathBuf,
+        headless: bool,
+        minimized: bool,
+        log_file: Option<PathBuf>,
+        e2e_control_port: Option<u16>,
+    },
+    InitConfig {
+        config_path: PathBuf,
+    },
     GenerateKey,
     PrintHelp,
     PrintVersion,
@@ -299,6 +347,9 @@ where
     let mut init_config = false;
     let mut generate_key = false;
     let mut headless = false;
+    let mut minimized = false;
+    let mut log_file: Option<PathBuf> = None;
+    let mut e2e_control_port: Option<u16> = None;
 
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
@@ -308,6 +359,7 @@ where
             "--generate-key" => generate_key = true,
             "--init-config" => init_config = true,
             "--headless" => headless = true,
+            "--minimized" => minimized = true,
             "--config" | "-c" => {
                 let value = iter
                     .next()
@@ -323,6 +375,46 @@ where
                     bail!("Config path for --config= must not be empty");
                 }
                 config_path = Some(PathBuf::from(value));
+            }
+            "--log-file" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --log-file"))?;
+                if value.trim().is_empty() {
+                    bail!("Log file path for --log-file must not be empty");
+                }
+                log_file = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--log-file=") => {
+                let value = &other["--log-file=".len()..];
+                if value.trim().is_empty() {
+                    bail!("Log file path for --log-file= must not be empty");
+                }
+                log_file = Some(PathBuf::from(value));
+            }
+            "--e2e-control-port" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --e2e-control-port"))?;
+                let port = value
+                    .trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("Invalid port '{value}' for --e2e-control-port"))?;
+                if port == 0 {
+                    bail!("--e2e-control-port must be > 0");
+                }
+                e2e_control_port = Some(port);
+            }
+            other if other.starts_with("--e2e-control-port=") => {
+                let value = &other["--e2e-control-port=".len()..];
+                let port = value
+                    .trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("Invalid port '{value}' for --e2e-control-port="))?;
+                if port == 0 {
+                    bail!("--e2e-control-port must be > 0");
+                }
+                e2e_control_port = Some(port);
             }
             unknown => {
                 bail!("Unknown CLI argument '{unknown}'. Use --help to see available options.");
@@ -344,23 +436,29 @@ where
     Ok(CliAction::Run {
         config_path: resolved_path,
         headless,
+        minimized,
+        log_file,
+        e2e_control_port,
     })
 }
 
 pub fn help_text() -> String {
     format!(
-        r#"{APP_NAME} Desktop v{APP_VERSION} — Zero-polling multi-device mesh daemon
+        r#"{APP_NAME} Desktop v{APP_VERSION} — Cross-OS HyperConnect-class mesh daemon & GUI
 
 USAGE:
     bifrost-desktop [OPTIONS]
 
 OPTIONS:
-    -c, --config <PATH>    Path to bifrost.toml (default: {})
-        --init-config      Write a default bifrost.toml with a fresh key and exit
-        --generate-key     Generate and print a 64-hex CSPRNG pairing key and exit
-        --headless         Run without system tray icon (suitable for services/CI)
-    -V, --version          Print version information and exit
-    -h, --help             Print this help message and exit
+    -c, --config <PATH>            Path to bifrost.toml (default: {})
+        --init-config              Write a default bifrost.toml with a fresh key and exit
+        --generate-key             Generate and print a 64-hex CSPRNG pairing key and exit
+        --minimized                Start minimized to the system tray (0% idle GPU/CPU)
+        --headless                 Run daemon without GUI or system tray (servers/CI/E2E)
+        --log-file <PATH>          Override rotating log file path
+        --e2e-control-port <PORT>  Bind loopback E2E JSON control API on 127.0.0.1:<PORT>
+    -V, --version                  Print version information and exit
+    -h, --help                     Print this help message and exit
 "#,
         default_config_path().display()
     )
@@ -472,13 +570,41 @@ enable_tray = false
             }
         );
         assert_eq!(
-            parse_cli_args(["--config=/tmp/c.toml", "--headless"]).unwrap(),
+            parse_cli_args([
+                "--config=/tmp/c.toml",
+                "--headless",
+                "--minimized",
+                "--log-file",
+                "/tmp/b.log",
+                "--e2e-control-port",
+                "19477"
+            ])
+            .unwrap(),
             CliAction::Run {
                 config_path: PathBuf::from("/tmp/c.toml"),
                 headless: true,
+                minimized: true,
+                log_file: Some(PathBuf::from("/tmp/b.log")),
+                e2e_control_port: Some(19477),
             }
         );
         assert!(parse_cli_args(["--unknown-flag"]).is_err());
         assert!(parse_cli_args(["--config"]).is_err());
+        assert!(parse_cli_args(["--e2e-control-port", "0"]).is_err());
+    }
+
+    #[test]
+    fn save_to_path_persists_v2_fields() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("saved.toml");
+        let mut cfg = DesktopConfig::default();
+        cfg.max_clipboard_mb = 24;
+        cfg.autostart = false;
+        cfg.save_to_path(&path).expect("save_to_path should succeed");
+
+        let loaded = load_config(&path).expect("load_config should succeed");
+        assert_eq!(loaded.max_clipboard_mb, 24);
+        assert_eq!(loaded.max_clipboard_bytes(), 24 * 1024 * 1024);
+        assert!(!loaded.autostart);
     }
 }

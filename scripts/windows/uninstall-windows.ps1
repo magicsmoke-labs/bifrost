@@ -15,8 +15,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = Join-Path $env:LOCALAPPDATA "Bifrost"
-$ConfigDir = Join-Path $env:APPDATA "Bifrost"
+$InstallDir = Join-Path -Path $env:LOCALAPPDATA -ChildPath "Bifrost"
+$ConfigDir = Join-Path -Path $env:APPDATA -ChildPath "Bifrost"
 $RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = "Bifrost"
 $AumidRegPath = "HKCU:\Software\Classes\AppUserModelId\Bifrost.Desktop"
@@ -31,33 +31,33 @@ else {
     Write-Host "==> bifrost-desktop.exe is not currently running."
 }
 
-if (Test-Path $RunRegPath) {
-    $runProp = Get-ItemProperty -Path $RunRegPath -Name $RunValueName -ErrorAction SilentlyContinue
+if (Test-Path -Path "$RunRegPath") {
+    $runProp = Get-ItemProperty -Path "$RunRegPath" -Name "$RunValueName" -ErrorAction SilentlyContinue
     if ($null -ne $runProp) {
         Write-Host "==> Removing HKCU logon autorun entry ($RunValueName)..."
-        Remove-ItemProperty -Path $RunRegPath -Name $RunValueName -Force
+        Remove-ItemProperty -Path "$RunRegPath" -Name "$RunValueName" -Force
     }
 }
 
-if (Test-Path $AumidRegPath) {
+if (Test-Path -Path "$AumidRegPath") {
     Write-Host "==> Removing WinRT Toast AUMID key ($AumidRegPath)..."
-    Remove-Item -Path $AumidRegPath -Recurse -Force
+    Remove-Item -Path "$AumidRegPath" -Recurse -Force
 }
 
-if (Test-Path $InstallDir) {
-    Write-Host "==> Removing installed binary directory ($InstallDir)..."
-    Remove-Item -Path $InstallDir -Recurse -Force
+if (Test-Path -LiteralPath "$InstallDir") {
+    Write-Host "==> Removing installed binary directory ('$InstallDir')..."
+    Remove-Item -LiteralPath "$InstallDir" -Recurse -Force
 }
 
 if ($PurgeConfig) {
-    if (Test-Path $ConfigDir) {
-        Write-Host "==> Purging user configuration directory ($ConfigDir)..."
-        Remove-Item -Path $ConfigDir -Recurse -Force
+    if (Test-Path -LiteralPath "$ConfigDir") {
+        Write-Host "==> Purging user configuration directory ('$ConfigDir')..."
+        Remove-Item -LiteralPath "$ConfigDir" -Recurse -Force
     }
 }
 else {
-    if (Test-Path $ConfigDir) {
-        Write-Host "==> Preserved user configuration at $ConfigDir (pass -PurgeConfig to remove)."
+    if (Test-Path -LiteralPath "$ConfigDir") {
+        Write-Host "==> Preserved user configuration at '$ConfigDir' (pass -PurgeConfig to remove)."
     }
 }
 

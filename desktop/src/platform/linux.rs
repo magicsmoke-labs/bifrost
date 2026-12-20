@@ -1,6 +1,7 @@
 use crate::platform::{
     compute_png_rgba_alias_hash, format_peer_menu_label, BatteryStatus, ClipboardWriter,
-    LocalClipboardEvent, NotificationService, PlatformRuntime, TrayCommand, TraySnapshot,
+    LocalClipboardEvent, MediaController, MediaStateSnapshot, NotificationService, PlatformRuntime,
+    RingController, TrayCommand, TraySnapshot,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
@@ -935,6 +936,153 @@ impl NotificationService for LinuxNotificationService {
 // Linux System Tray (StatusNotifierItem via ksni) & Power Telemetry
 // ============================================================================
 
+pub fn pick_file_linux_public() -> Option<PathBuf> {
+    pick_file_linux()
+}
+
+pub fn play_linux_ring_pulse() {
+    // Emit terminal bell if attached and attempt a short freedesktop alert sound via paplay/canberra-gtk-play.
+    let _ = Command::new("canberra-gtk-play")
+        .args(["-i", "phone-incoming-call"])
+        .status()
+        .or_else(|_| {
+            Command::new("paplay")
+                .arg("/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
+                .status()
+        });
+}
+
+struct LinuxMediaController {
+    conn: Option<zbus::blocking::Connection>,
+}
+
+impl LinuxMediaController {
+    fn new() -> Self {
+        let conn = zbus::blocking::Connection::session().ok();
+        Self { conn }
+    }
+
+    fn find_mpris_bus(&self) -> Option<String> {
+        let conn = self.conn.as_ref()?;
+        let proxy = zbus::blocking::Proxy::new(
+            conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .ok()?;
+        let names: Vec<String> = proxy.call("ListNames", &()).ok()?;
+        names
+            .into_iter()
+            .find(|n| n.starts_with("org.mpris.MediaPlayer2."))
+    }
+}
+
+impl MediaController for LinuxMediaController {
+    fn read_media_state(&self) -> Option<MediaStateSnapshot> {
+        let conn = self.conn.as_ref()?;
+        let bus_name = self.find_mpris_bus()?;
+        let proxy = zbus::blocking::Proxy::new(
+            conn,
+            bus_name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.freedesktop.DBus.Properties",
+        )
+        .ok()?;
+
+        let playback: String = proxy
+            .call("Get", &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"))
+            .ok()
+            .and_then(|v: zbus::zvariant::OwnedValue| String::try_from(v).ok())
+            .unwrap_or_default();
+        let is_playing = playback.eq_ignore_ascii_case("Playing");
+
+        let meta_val: zbus::zvariant::OwnedValue = proxy
+            .call("Get", &("org.mpris.MediaPlayer2.Player", "Metadata"))
+            .ok()?;
+        let meta: HashMap<String, zbus::zvariant::OwnedValue> =
+            HashMap::try_from(meta_val).ok()?;
+
+        let title = meta
+            .get("xesam:title")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let album = meta
+            .get("xesam:album")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let artist = meta
+            .get("xesam:artist")
+            .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+            .map(|list| list.join(", "))
+            .unwrap_or_default();
+
+        if title.is_empty() && artist.is_empty() && album.is_empty() {
+            return None;
+        }
+        Some(MediaStateSnapshot {
+            title,
+            artist,
+            album,
+            is_playing,
+            volume_percent: None,
+        })
+    }
+
+    fn execute_command(&self, command: &str, volume_percent: Option<u8>) -> Result<()> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(());
+        };
+        let Some(bus_name) = self.find_mpris_bus() else {
+            return Ok(());
+        };
+        let proxy = zbus::blocking::Proxy::new(
+            conn,
+            bus_name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )?;
+        match command {
+            "play" => {
+                let _: () = proxy.call("Play", &())?;
+            }
+            "pause" => {
+                let _: () = proxy.call("Pause", &())?;
+            }
+            "play_pause" => {
+                let _: () = proxy.call("PlayPause", &())?;
+            }
+            "next" => {
+                let _: () = proxy.call("Next", &())?;
+            }
+            "previous" => {
+                let _: () = proxy.call("Previous", &())?;
+            }
+            "set_volume" => {
+                if let Some(pct) = volume_percent {
+                    let props = zbus::blocking::Proxy::new(
+                        conn,
+                        bus_name.as_str(),
+                        "/org/mpris/MediaPlayer2",
+                        "org.freedesktop.DBus.Properties",
+                    )?;
+                    let vol = (pct.min(100) as f64) / 100.0;
+                    let _: () = props.call(
+                        "Set",
+                        &(
+                            "org.mpris.MediaPlayer2.Player",
+                            "Volume",
+                            zbus::zvariant::Value::from(vol),
+                        ),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn pick_file_linux() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args(["--file-selection", "--title=Bifrost — Select File to Send"])
@@ -983,6 +1131,10 @@ impl Tray for BifrostLinuxTray {
         "network-wireless".to_string()
     }
 
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.cmd_tx.send(TrayCommand::ToggleWindow);
+    }
+
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = Vec::new();
         let header = if self.snapshot.local_device_name.is_empty() {
@@ -1022,6 +1174,17 @@ impl Tray for BifrostLinuxTray {
         }
 
         items.push(MenuItem::Separator);
+
+        items.push(
+            StandardItem {
+                label: "Open Bifrost Dashboard".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.cmd_tx.send(TrayCommand::ToggleWindow);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
 
         items.push(
             CheckmarkItem {
@@ -1223,8 +1386,12 @@ pub fn init_linux_platform(enable_tray: bool, _download_dir: PathBuf) -> Result<
 
     let read_battery: Arc<dyn Fn() -> BatteryStatus + Send + Sync> =
         Arc::new(read_linux_battery);
+    let media_controller: Arc<dyn MediaController> = Arc::new(LinuxMediaController::new());
+    let ring_controller = Arc::new(RingController::new());
+    let ring_shutdown = Arc::clone(&ring_controller);
 
     let shutdown = Box::new(move || {
+        ring_shutdown.stop();
         if let Some(handle) = tray_handle {
             handle.shutdown();
         }
@@ -1240,6 +1407,8 @@ pub fn init_linux_platform(enable_tray: bool, _download_dir: PathBuf) -> Result<
         tray_cmd_rx,
         tray_updater,
         read_battery,
+        media_controller,
+        ring_controller,
         shutdown,
     })
 }

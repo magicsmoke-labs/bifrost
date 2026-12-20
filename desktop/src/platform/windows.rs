@@ -1,7 +1,8 @@
 use crate::platform::{
     cf_dib_to_png, compute_png_rgba_alias_hash, format_peer_menu_label, make_winrt_toast_tag,
     png_to_cf_dib, xml_escape, BatteryStatus, ClipboardWriter, LocalClipboardEvent,
-    NotificationService, PlatformRuntime, TrayCommand, TraySnapshot,
+    MediaController, MediaStateSnapshot, NotificationService, PlatformRuntime, RingController,
+    TrayCommand, TraySnapshot,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
@@ -20,6 +21,10 @@ use tracing::{debug, info, warn};
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
 use windows::UI::Notifications::{
     ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
 };
@@ -31,6 +36,7 @@ use windows_sys::Win32::System::DataExchange::{
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{Beep, MessageBeep};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -40,18 +46,23 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_VOLUME_DOWN, VK_VOLUME_UP,
+};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 const BIFROST_AUMID: &str = "Bifrost.Desktop";
@@ -63,6 +74,7 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_REFRESH: u32 = WM_APP + 2;
 
 const TRAY_ICON_ID: u32 = 1;
+const MENU_ID_OPEN_DASHBOARD: usize = 1000;
 const MENU_ID_TOGGLE_PAUSE: usize = 1001;
 const MENU_ID_SEND_FILE_ALL: usize = 1002;
 const MENU_ID_OPEN_DOWNLOADS: usize = 1003;
@@ -588,6 +600,154 @@ struct TrayWindowState {
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
 }
 
+pub fn pick_file_win32_public() -> Option<PathBuf> {
+    pick_file_win32(null_mut())
+}
+
+pub fn play_windows_ring_pulse() {
+    unsafe {
+        if Beep(880, 320) == 0 {
+            let _ = MessageBeep(0xFFFFFFFF);
+        }
+    }
+}
+
+pub fn open_windows_url(url: &str) -> Result<()> {
+    let op_w = to_wide_null("open");
+    let url_w = to_wide_null(url);
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc <= 32 {
+        bail!("ShellExecuteW failed with code {rc} for URL");
+    }
+    Ok(())
+}
+
+fn send_media_vk(vk: u16) {
+    unsafe {
+        let down = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [down, up];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+struct WindowsMediaController;
+
+impl MediaController for WindowsMediaController {
+    fn read_media_state(&self) -> Option<MediaStateSnapshot> {
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()?
+            .get()
+            .ok()?;
+        let session = mgr.GetCurrentSession().ok()?;
+        let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+        let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
+        let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
+        let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+        let is_playing = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|info| info.PlaybackStatus().ok())
+            .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+            .unwrap_or(false);
+
+        if title.is_empty() && artist.is_empty() && album.is_empty() {
+            return None;
+        }
+        Some(MediaStateSnapshot {
+            title,
+            artist,
+            album,
+            is_playing,
+            volume_percent: None,
+        })
+    }
+
+    fn execute_command(&self, command: &str, _volume_percent: Option<u8>) -> Result<()> {
+        // Attempt WinRT SMTC session control first for playback actions.
+        let handled_via_smtc = (|| -> Option<bool> {
+            let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()?
+                .get()
+                .ok()?;
+            let session = mgr.GetCurrentSession().ok()?;
+            let ok = match command {
+                "play" => session.TryPlayAsync().ok()?.get().ok().unwrap_or(false),
+                "pause" => session.TryPauseAsync().ok()?.get().ok().unwrap_or(false),
+                "play_pause" => session
+                    .TryTogglePlayPauseAsync()
+                    .ok()?
+                    .get()
+                    .ok()
+                    .unwrap_or(false),
+                "next" => session.TrySkipNextAsync().ok()?.get().ok().unwrap_or(false),
+                "previous" => session
+                    .TrySkipPreviousAsync()
+                    .ok()?
+                    .get()
+                    .ok()
+                    .unwrap_or(false),
+                _ => false,
+            };
+            Some(ok)
+        })()
+        .unwrap_or(false);
+
+        if handled_via_smtc {
+            return Ok(());
+        }
+
+        // Win32 SendInput media key fallback (also handles volume_up / volume_down).
+        match command {
+            "play" | "pause" | "play_pause" => send_media_vk(VK_MEDIA_PLAY_PAUSE),
+            "next" => send_media_vk(VK_MEDIA_NEXT_TRACK),
+            "previous" => send_media_vk(VK_MEDIA_PREV_TRACK),
+            "volume_up" => send_media_vk(VK_VOLUME_UP),
+            "volume_down" => send_media_vk(VK_VOLUME_DOWN),
+            "set_volume" => {}
+            other => {
+                debug!(command = other, "Unsupported media command on Windows");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn pick_file_win32(owner_hwnd: HWND) -> Option<PathBuf> {
     unsafe {
         let mut buffer = vec![0u16; 4096];
@@ -669,6 +829,14 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWindowState) {
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
+    let open_dash_w = to_wide_null("Open Bifrost Dashboard");
+    AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_OPEN_DASHBOARD,
+        open_dash_w.as_ptr(),
+    );
+
     let pause_flags = MF_STRING
         | if snapshot.sync_paused {
             MF_CHECKED
@@ -737,6 +905,9 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWindowState) {
 
     match chosen {
         0 => {}
+        MENU_ID_OPEN_DASHBOARD => {
+            let _ = state.cmd_tx.send(TrayCommand::ToggleWindow);
+        }
         MENU_ID_TOGGLE_PAUSE => {
             let _ = state.cmd_tx.send(TrayCommand::TogglePause);
         }
@@ -795,7 +966,12 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_TRAY_CALLBACK => {
             let mouse_msg = (lparam as u32) & 0xFFFF;
-            if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
+                if !ptr.is_null() {
+                    let _ = (*ptr).cmd_tx.send(TrayCommand::ToggleWindow);
+                }
+            } else if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
                 if !ptr.is_null() {
                     show_tray_context_menu(hwnd, &*ptr);
@@ -1012,8 +1188,12 @@ pub fn init_windows_platform(
 
     let read_battery: Arc<dyn Fn() -> BatteryStatus + Send + Sync> =
         Arc::new(read_windows_battery);
+    let media_controller: Arc<dyn MediaController> = Arc::new(WindowsMediaController);
+    let ring_controller = Arc::new(RingController::new());
+    let ring_shutdown = Arc::clone(&ring_controller);
 
     let shutdown = Box::new(move || {
+        ring_shutdown.stop();
         let clip_h = clip_hwnd.load(Ordering::Acquire);
         if clip_h != 0 {
             unsafe {
@@ -1041,6 +1221,8 @@ pub fn init_windows_platform(
         tray_cmd_rx,
         tray_updater,
         read_battery,
+        media_controller,
+        ring_controller,
         shutdown,
     })
 }

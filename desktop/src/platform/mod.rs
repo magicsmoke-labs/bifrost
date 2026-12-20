@@ -5,7 +5,10 @@ use bifrost_core::protocol::PlatformKind;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[cfg(target_os = "windows")]
@@ -29,6 +32,7 @@ pub struct LocalClipboardEvent {
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
+    ToggleWindow,
     TogglePause,
     SendFile {
         path: PathBuf,
@@ -36,6 +40,91 @@ pub enum TrayCommand {
     },
     OpenDownloads,
     Quit,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaStateSnapshot {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    pub volume_percent: Option<u8>,
+}
+
+pub trait MediaController: Send + Sync {
+    fn read_media_state(&self) -> Option<MediaStateSnapshot>;
+    fn execute_command(&self, command: &str, volume_percent: Option<u8>) -> Result<()>;
+}
+
+/// Cancellable background ring alert controller for Find My Device.
+pub struct RingController {
+    active: Arc<AtomicBool>,
+}
+
+impl RingController {
+    pub fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_ringing(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn set_ringing(&self, enable: bool, reason: &str) {
+        if !enable {
+            self.active.store(false, Ordering::Release);
+            return;
+        }
+        if self.active.swap(true, Ordering::AcqRel) {
+            // Already ringing.
+            return;
+        }
+        let flag = Arc::clone(&self.active);
+        let reason_owned = reason.to_string();
+        let _ = thread::Builder::new()
+            .name("bifrost-ring-alert".to_string())
+            .spawn(move || {
+                tracing::info!(reason = %reason_owned, "Find My Device ring started");
+                // Ring for up to 30 seconds unless cancelled.
+                for _ in 0..30 {
+                    if !flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    play_ring_pulse();
+                    for _ in 0..10 {
+                        if !flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(65));
+                    }
+                }
+                flag.store(false, Ordering::Release);
+                tracing::info!("Find My Device ring stopped");
+            });
+    }
+
+    pub fn stop(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+impl Default for RingController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn play_ring_pulse() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::play_windows_ring_pulse();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::play_linux_ring_pulse();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +163,8 @@ pub struct PlatformRuntime {
     pub tray_cmd_rx: mpsc::UnboundedReceiver<TrayCommand>,
     pub tray_updater: Arc<dyn Fn(TraySnapshot) + Send + Sync>,
     pub read_battery: Arc<dyn Fn() -> BatteryStatus + Send + Sync>,
+    pub media_controller: Arc<dyn MediaController>,
+    pub ring_controller: Arc<RingController>,
     pub shutdown: Box<dyn FnOnce() + Send>,
 }
 
@@ -269,6 +360,73 @@ pub fn make_winrt_toast_tag(notif_key: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Opens a native OS file picker dialog and returns the selected file path, if any.
+pub fn pick_file_dialog() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::pick_file_win32_public()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::pick_file_linux_public()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Strictly validates that a URL uses only `http://` or `https://` with a non-empty host
+/// and contains no control characters or whitespace.
+pub fn validate_web_url(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        bail!("URL must not be empty");
+    }
+    if trimmed.len() > 4096 {
+        bail!("URL exceeds maximum allowed length");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("URL contains forbidden control or whitespace characters");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        bail!("Rejected URL scheme: only http:// and https:// URLs are permitted");
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') {
+        bail!("URL must contain a valid host");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and opens an `http://` or `https://` URL in the default OS browser.
+/// Strictly rejects any non-`http://`/`https://` scheme.
+pub fn open_url_in_browser(url: &str) -> Result<String> {
+    let validated = validate_web_url(url)?;
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_windows_url(&validated)?;
+        Ok(validated)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .with_context(|| format!("Failed to launch xdg-open for {validated}"))?;
+        Ok(validated)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        bail!("Opening browser URLs is not supported on this OS")
+    }
+}
+
 /// Opens a directory in the host OS file manager (Explorer on Windows, xdg-open on Linux).
 pub fn open_directory_in_file_manager(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
@@ -355,12 +513,14 @@ mod tests {
             device_id: "dev-1".into(),
             device_name: "Pixel 9 Pro".into(),
             platform: PlatformKind::Android,
-            app_version: "1.0.0".into(),
+            app_version: "2.0.0".into(),
             battery_percent: Some(87),
             is_charging: Some(false),
             screen_on: true,
             clipboard_mode: "privileged_root".into(),
             sync_paused: false,
+            transport_kind: bifrost_core::protocol::TransportKind::Lan,
+            rtt_ms: Some(4),
         };
         assert_eq!(format_peer_menu_label(&android), "Pixel 9 Pro (Android) — 87%");
 
@@ -368,16 +528,31 @@ mod tests {
             device_id: "dev-2".into(),
             device_name: "Linux-Laptop".into(),
             platform: PlatformKind::Linux,
-            app_version: "1.0.0".into(),
+            app_version: "2.0.0".into(),
             battery_percent: None,
             is_charging: Some(true),
             screen_on: true,
             clipboard_mode: "wayland_data_control".into(),
             sync_paused: true,
+            transport_kind: bifrost_core::protocol::TransportKind::Tailscale,
+            rtt_ms: Some(18),
         };
         assert_eq!(
             format_peer_menu_label(&linux),
             "Linux-Laptop (Linux) — AC [Paused]"
         );
+    }
+
+    #[test]
+    fn validate_web_url_allows_only_http_and_https() {
+        assert!(validate_web_url("https://example.com/path?a=1").is_ok());
+        assert!(validate_web_url("http://192.168.1.1:8080").is_ok());
+        assert!(validate_web_url("HTTPS://Example.COM").is_ok());
+        assert!(validate_web_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_web_url("javascript:alert(1)").is_err());
+        assert!(validate_web_url("ms-msdt:/id").is_err());
+        assert!(validate_web_url("https://example.com/a b").is_err());
+        assert!(validate_web_url("https://").is_err());
+        assert!(validate_web_url("").is_err());
     }
 }
