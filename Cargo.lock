@@ -366,7 +366,6 @@ dependencies = [
  "anyhow",
  "base64",
  "bifrost-core",
- "bytes",
  "eframe",
  "hex",
  "image",
@@ -395,12 +394,14 @@ name = "bifrost-tests"
 version = "2.0.0"
 dependencies = [
  "bifrost-core",
+ "bytes",
  "hex",
  "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

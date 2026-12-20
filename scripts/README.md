@@ -1,6 +1,6 @@
 # Bifrost Install, Service & Build Scripts
 
-This directory contains non-root platform installers, the hardened Linux `systemd --user` service unit, and reproducible workspace build helpers for **Bifrost v1**.
+This directory contains non-root platform installers, the hardened Linux `systemd --user` service unit, reproducible workspace build helpers, and the live Android Studio Emulator E2E test runner for **Bifrost v2**.
 
 ## Directory Layout
 
@@ -12,6 +12,7 @@ This directory contains non-root platform installers, the hardened Linux `system
 | `scripts/windows/uninstall-windows.ps1` | Windows | Stops `bifrost-desktop.exe`, removes HKCU autorun, AUMID key, and binary (preserves config unless `-PurgeConfig` is passed) |
 | `scripts/build-all.ps1` | Windows | Builds Rust workspace (`--release`), runs workspace tests, and builds the Android APK via `android\gradlew.bat` |
 | `scripts/build-all.sh` | Linux/macOS | Builds Rust workspace (`--release`), runs workspace tests, and builds the Android APK via `android/gradlew` |
+| `scripts/test-e2e-emulator.ps1` | Windows | Automated live Android Studio Emulator + Windows Desktop E2E test runner (PE GUI subsystem check, encrypted handshake, clipboard, 300 KiB file transfer, reconnect recovery, Ring/OpenUrl) |
 
 ---
 
@@ -95,3 +96,24 @@ chmod +x scripts/build-all.sh
 ### Prerequisites
 - **Rust**: Stable toolchain (`cargo`, `rustc`) — on Windows, `.toolchain\invoke-cargo.ps1` is used automatically when present.
 - **Android APK**: JDK 17+ (`JAVA_HOME`) and Android SDK (`ANDROID_HOME` / `android/local.properties`).
+
+---
+
+## Live Android Studio Emulator E2E Tests
+
+Runs a full end-to-end integration test pairing the compiled release `target\release\bifrost-desktop.exe` (verified as `IMAGE_SUBSYSTEM_WINDOWS_GUI`) against the debug `android\app\build\outputs\apk\debug\app-debug.apk` on a live Android Studio Emulator:
+
+```powershell
+# Auto-attach to a running emulator (or launch the first AVD headless) and run all 5 E2E suites:
+powershell -ExecutionPolicy Bypass -File .\scripts\test-e2e-emulator.ps1
+
+# Target a specific AVD and leave it running after tests complete:
+powershell -ExecutionPolicy Bypass -File .\scripts\test-e2e-emulator.ps1 -AvdName Medium_Phone_API_36.1 -KeepEmulatorRunning
+```
+
+Parameters:
+- `-AvdName <string>`: Specific AVD to boot if no emulator is currently online (defaults to first available AVD).
+- `-Port <int>`: Bifrost WebSocket hub port forwarded via `adb reverse` (default: `9477`).
+- `-ControlPort <int>`: Loopback HTTP port for the desktop E2E control API (default: `19477`).
+- `-KeepEmulatorRunning`: Keep a newly launched emulator running after cleanup.
+- `-BootTimeoutSec <int>`: Maximum seconds to wait for emulator boot completion (default: `180`).

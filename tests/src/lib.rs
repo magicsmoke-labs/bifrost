@@ -2,7 +2,7 @@
 
 use bifrost_core::error::CoreError;
 use bifrost_core::mesh::{MeshEvent, MeshNode, MeshNodeConfig, MeshNodeHandle, PeerInfo};
-use bifrost_core::protocol::{PlatformKind, WS_PATH};
+use bifrost_core::protocol::{PlatformKind, DEFAULT_MAX_CLIPBOARD_BYTES, WS_PATH};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -116,13 +116,14 @@ impl TestNode {
             device_id: device_id.into(),
             device_name: device_name.into(),
             platform,
-            app_version: "1.0.0-test".to_string(),
+            app_version: "2.0.0-test".to_string(),
             pairing_key: pairing_key.into(),
             listen_addr,
             peer_urls,
             download_dir: download_dir.clone(),
             heartbeat_interval,
             clipboard_mode,
+            max_clipboard_bytes: DEFAULT_MAX_CLIPBOARD_BYTES,
         };
 
         let (handle, events) = MeshNode::start(config.clone()).await?;

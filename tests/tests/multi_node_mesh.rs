@@ -3,16 +3,21 @@
 use bifrost_core::clipboard::{compute_rgba_pixel_hash, ClipboardMime, ClipboardTracker};
 use bifrost_core::crypto::sha256_hex;
 use bifrost_core::mesh::{MeshEvent, PeerInfo};
-use bifrost_core::protocol::PlatformKind;
-use bifrost_tests::{
-    assert_file_sha256, assert_no_part_files, encode_minimal_png_rgba, init_test_tracing,
-    wait_for_peer_count, wait_for_peer_ids, wait_for_peer_presence, write_deterministic_file,
-    TestNode,
+use bifrost_core::protocol::{
+    classify_endpoint_transport, PacketPayload, PlatformKind, QrPairingPayload, TransportKind,
+    VideoCodec, VideoStreamFrame,
 };
+use bifrost_tests::{
+    assert_file_sha256, assert_no_part_files, encode_minimal_png_rgba, generate_deterministic_bytes,
+    init_test_tracing, wait_for_peer_count, wait_for_peer_ids, wait_for_peer_presence,
+    write_deterministic_file, TestNode,
+};
+use bytes::Bytes;
 use std::collections::HashSet;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout_at, Instant};
+use uuid::Uuid;
 
 const TEST_PSK: &str = "bifrost-integration-test-psk-2026";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -996,6 +1001,7 @@ async fn test_notification_mirroring_and_bidirectional_dismiss() {
             title,
             body,
             dismissible,
+            ..
         } => Some((
             from_device_id.clone(),
             notif_key.clone(),
@@ -1175,4 +1181,762 @@ async fn test_peer_disconnect_and_automatic_reconnect() {
 
     linux_peer.shutdown().await;
     win_hub_v2.shutdown().await;
+}
+
+// ============================================================================
+// Bifrost v2 Integration Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_v2_large_12mib_clipboard_sync() {
+    init_test_tracing();
+
+    let (mut win_hub, mut linux_peer, mut android_peer) = start_three_node_mesh().await;
+    win_hub.drain_events();
+    linux_peer.drain_events();
+    android_peer.drain_events();
+
+    // Build a deterministic 12 MiB ASCII payload (> v1 8 MiB limit, within v2 16 MiB default).
+    const SIZE_12_MIB: usize = 12 * 1024 * 1024;
+    let mut payload_12mib = generate_deterministic_bytes(0xC11B_0A12, SIZE_12_MIB);
+    for b in &mut payload_12mib {
+        *b = b'A' + (*b % 26);
+    }
+    let expected_sha = sha256_hex(&payload_12mib);
+
+    let published = android_peer
+        .handle
+        .publish_local_clipboard(ClipboardMime::PlainText, payload_12mib.clone())
+        .await
+        .expect("12 MiB clipboard publish failed");
+    assert!(published, "12 MiB clipboard publish must return true");
+
+    let extract_clip = |ev: &MeshEvent| match ev {
+        MeshEvent::ClipboardReceived(payload) => Some(payload.clone()),
+        _ => None,
+    };
+
+    let large_timeout = Duration::from_secs(25);
+    let (hub_clip, linux_clip) = tokio::join!(
+        win_hub.wait_event(large_timeout, extract_clip),
+        linux_peer.wait_event(large_timeout, extract_clip),
+    );
+    let hub_clip = hub_clip.expect("win-hub did not receive 12 MiB clipboard");
+    let linux_clip = linux_clip.expect("linux-peer did not receive 12 MiB clipboard");
+
+    for (name, received) in [("win-hub", &hub_clip), ("linux-peer", &linux_clip)] {
+        assert_eq!(received.mime, ClipboardMime::PlainText, "{name}");
+        assert_eq!(received.bytes.len(), SIZE_12_MIB, "{name} byte len");
+        assert_eq!(received.sha256_hex, expected_sha, "{name} sha256");
+        assert_eq!(received.bytes, payload_12mib, "{name} exact bytes");
+    }
+
+    // Verify immediate OS echo suppression & zero loop on the 12 MiB payload.
+    let hub_echo = win_hub
+        .handle
+        .publish_local_clipboard(hub_clip.mime, hub_clip.bytes)
+        .await
+        .expect("win-hub echo publish failed");
+    let linux_echo = linux_peer
+        .handle
+        .publish_local_clipboard(linux_clip.mime, linux_clip.bytes)
+        .await
+        .expect("linux-peer echo publish failed");
+    assert!(!hub_echo, "win-hub 12 MiB echo MUST be suppressed");
+    assert!(!linux_echo, "linux-peer 12 MiB echo MUST be suppressed");
+
+    let is_clip = |ev: &MeshEvent| matches!(ev, MeshEvent::ClipboardReceived(_));
+    let quiet = Duration::from_millis(400);
+    let (qh, ql, qa) = tokio::join!(
+        win_hub.assert_no_event(quiet, is_clip),
+        linux_peer.assert_no_event(quiet, is_clip),
+        android_peer.assert_no_event(quiet, is_clip),
+    );
+    qh.expect("unexpected 12 MiB clipboard loop on win-hub");
+    ql.expect("unexpected 12 MiB clipboard loop on linux-peer");
+    qa.expect("unexpected 12 MiB clipboard loop on android-peer");
+
+    android_peer.shutdown().await;
+    linux_peer.shutdown().await;
+    win_hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_screen_and_camera_binary_streaming_and_input() {
+    init_test_tracing();
+
+    // 3-node topology: linux-peer <-> win-hub (relay) <-> android-peer.
+    let (win_hub, mut linux_peer, mut android_peer) = start_three_node_mesh().await;
+    linux_peer.drain_events();
+    android_peer.drain_events();
+
+    // 1. ScreenControl (start) + relayed 0x03 ScreenFrame.
+    let screen_session_id = Uuid::new_v4();
+    linux_peer
+        .handle
+        .send_payload(
+            Some("android-peer".to_string()),
+            PacketPayload::ScreenControl {
+                session_id: screen_session_id.to_string(),
+                action: "start".to_string(),
+                max_width: 1080,
+                fps: 20,
+                quality: 70,
+                active: true,
+                error: None,
+            },
+        )
+        .await
+        .expect("send ScreenControl failed");
+
+    let sc_ev = android_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::ScreenControlReceived {
+                from_device_id,
+                session_id,
+                action,
+                max_width,
+                fps,
+                quality,
+                active,
+                error,
+            } => Some((
+                from_device_id.clone(),
+                session_id.clone(),
+                action.clone(),
+                *max_width,
+                *fps,
+                *quality,
+                *active,
+                error.clone(),
+            )),
+            _ => None,
+        })
+        .await
+        .expect("android-peer did not receive ScreenControl");
+    assert_eq!(sc_ev.0, "linux-peer");
+    assert_eq!(sc_ev.1, screen_session_id.to_string());
+    assert_eq!(sc_ev.2, "start");
+    assert_eq!(sc_ev.3, 1080);
+    assert_eq!(sc_ev.4, 20);
+    assert_eq!(sc_ev.5, 70);
+    assert!(sc_ev.6);
+    assert!(sc_ev.7.is_none());
+
+    let screen_frame = VideoStreamFrame {
+        session_id: screen_session_id,
+        frame_seq: 1,
+        timestamp_ms: 1_765_613_214_001,
+        width: 1080,
+        height: 2400,
+        codec: VideoCodec::Jpeg,
+        flags: 0x01,
+        data: Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9]),
+    };
+
+    android_peer
+        .handle
+        .send_screen_frame(Some("linux-peer".to_string()), screen_frame.clone())
+        .await
+        .expect("send_screen_frame failed");
+
+    let recv_screen = linux_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::ScreenFrameReceived {
+                from_device_id,
+                frame,
+            } => Some((from_device_id.clone(), frame.clone())),
+            _ => None,
+        })
+        .await
+        .expect("linux-peer did not receive relayed ScreenFrame");
+    assert_eq!(recv_screen.1, screen_frame);
+
+    // 2. CameraControl (start_preview) + relayed 0x04 CameraFrame.
+    let cam_session_id = Uuid::new_v4();
+    linux_peer
+        .handle
+        .send_payload(
+            Some("android-peer".to_string()),
+            PacketPayload::CameraControl {
+                session_id: cam_session_id.to_string(),
+                action: "start_preview".to_string(),
+                facing: "back".to_string(),
+                quality: 75,
+                active: true,
+                error: None,
+            },
+        )
+        .await
+        .expect("send CameraControl failed");
+
+    let cc_ev = android_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::CameraControlReceived {
+                from_device_id,
+                session_id,
+                action,
+                facing,
+                quality,
+                active,
+                error,
+            } => Some((
+                from_device_id.clone(),
+                session_id.clone(),
+                action.clone(),
+                facing.clone(),
+                *quality,
+                *active,
+                error.clone(),
+            )),
+            _ => None,
+        })
+        .await
+        .expect("android-peer did not receive CameraControl");
+    assert_eq!(cc_ev.0, "linux-peer");
+    assert_eq!(cc_ev.1, cam_session_id.to_string());
+    assert_eq!(cc_ev.2, "start_preview");
+    assert_eq!(cc_ev.3, "back");
+    assert_eq!(cc_ev.4, 75);
+    assert!(cc_ev.5);
+    assert!(cc_ev.6.is_none());
+
+    let cam_frame = VideoStreamFrame {
+        session_id: cam_session_id,
+        frame_seq: 42,
+        timestamp_ms: 1_765_613_214_555,
+        width: 1280,
+        height: 720,
+        codec: VideoCodec::Jpeg,
+        flags: 0x09, // keyframe + front_camera bit
+        data: Bytes::from_static(&[0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9]),
+    };
+
+    android_peer
+        .handle
+        .send_camera_frame(Some("linux-peer".to_string()), cam_frame.clone())
+        .await
+        .expect("send_camera_frame failed");
+
+    let recv_cam = linux_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::CameraFrameReceived {
+                from_device_id,
+                frame,
+            } => Some((from_device_id.clone(), frame.clone())),
+            _ => None,
+        })
+        .await
+        .expect("linux-peer did not receive relayed CameraFrame");
+    assert_eq!(recv_cam.1, cam_frame);
+
+    // 3. InputEvent injection: tap, swipe, text, nav_back.
+    let inputs = vec![
+        PacketPayload::InputEvent {
+            session_id: screen_session_id.to_string(),
+            kind: "tap".to_string(),
+            norm_x: 0.5,
+            norm_y: 0.35,
+            end_norm_x: 0.5,
+            end_norm_y: 0.35,
+            duration_ms: 50,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+            key_code: None,
+            text: None,
+        },
+        PacketPayload::InputEvent {
+            session_id: screen_session_id.to_string(),
+            kind: "swipe".to_string(),
+            norm_x: 0.2,
+            norm_y: 0.8,
+            end_norm_x: 0.2,
+            end_norm_y: 0.2,
+            duration_ms: 250,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+            key_code: None,
+            text: None,
+        },
+        PacketPayload::InputEvent {
+            session_id: screen_session_id.to_string(),
+            kind: "text".to_string(),
+            norm_x: 0.0,
+            norm_y: 0.0,
+            end_norm_x: 0.0,
+            end_norm_y: 0.0,
+            duration_ms: 0,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+            key_code: None,
+            text: Some("hello bifrost v2".to_string()),
+        },
+        PacketPayload::InputEvent {
+            session_id: screen_session_id.to_string(),
+            kind: "nav_back".to_string(),
+            norm_x: 0.0,
+            norm_y: 0.0,
+            end_norm_x: 0.0,
+            end_norm_y: 0.0,
+            duration_ms: 0,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+            key_code: None,
+            text: None,
+        },
+    ];
+
+    for payload in inputs {
+        linux_peer
+            .handle
+            .send_payload(Some("android-peer".to_string()), payload)
+            .await
+            .expect("send InputEvent failed");
+    }
+
+    let mut received_kinds = Vec::new();
+    for _ in 0..4 {
+        let ev = android_peer
+            .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+                MeshEvent::InputEventReceived {
+                    from_device_id,
+                    session_id,
+                    kind,
+                    norm_x,
+                    norm_y,
+                    end_norm_x,
+                    end_norm_y,
+                    duration_ms,
+                    text,
+                    ..
+                } => Some((
+                    from_device_id.clone(),
+                    session_id.clone(),
+                    kind.clone(),
+                    *norm_x,
+                    *norm_y,
+                    *end_norm_x,
+                    *end_norm_y,
+                    *duration_ms,
+                    text.clone(),
+                )),
+                _ => None,
+            })
+            .await
+            .expect("android-peer did not receive InputEvent");
+        assert_eq!(ev.0, "linux-peer");
+        assert_eq!(ev.1, screen_session_id.to_string());
+        match ev.2.as_str() {
+            "tap" => {
+                assert!((ev.3 - 0.5).abs() < 1e-5);
+                assert!((ev.4 - 0.35).abs() < 1e-5);
+                assert_eq!(ev.7, 50);
+            }
+            "swipe" => {
+                assert!((ev.4 - 0.8).abs() < 1e-5);
+                assert!((ev.6 - 0.2).abs() < 1e-5);
+                assert_eq!(ev.7, 250);
+            }
+            "text" => {
+                assert_eq!(ev.8.as_deref(), Some("hello bifrost v2"));
+            }
+            "nav_back" => {}
+            other => panic!("unexpected InputEvent kind: {other}"),
+        }
+        received_kinds.push(ev.2);
+    }
+    assert_eq!(received_kinds, vec!["tap", "swipe", "text", "nav_back"]);
+
+    android_peer.shutdown().await;
+    linux_peer.shutdown().await;
+    win_hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_media_call_quickreply_ring_and_openurl() {
+    init_test_tracing();
+
+    let (mut win_hub, mut linux_peer, mut android_peer) = start_three_node_mesh().await;
+    win_hub.drain_events();
+    linux_peer.drain_events();
+    android_peer.drain_events();
+
+    // 1. MediaState broadcast from android-peer -> win-hub & linux-peer.
+    android_peer
+        .handle
+        .send_payload(
+            None,
+            PacketPayload::MediaState {
+                title: "Midnight City".to_string(),
+                artist: "M83".to_string(),
+                album: "Hurry Up, We're Dreaming".to_string(),
+                is_playing: true,
+                volume_percent: Some(65),
+            },
+        )
+        .await
+        .expect("send MediaState failed");
+
+    let extract_media = |ev: &MeshEvent| match ev {
+        MeshEvent::MediaStateUpdated {
+            from_device_id,
+            title,
+            artist,
+            album,
+            is_playing,
+            volume_percent,
+        } => Some((
+            from_device_id.clone(),
+            title.clone(),
+            artist.clone(),
+            album.clone(),
+            *is_playing,
+            *volume_percent,
+        )),
+        _ => None,
+    };
+    let (hub_media, linux_media) = tokio::join!(
+        win_hub.wait_event(DEFAULT_TIMEOUT, extract_media),
+        linux_peer.wait_event(DEFAULT_TIMEOUT, extract_media),
+    );
+    for m in [
+        hub_media.expect("win-hub missed MediaState"),
+        linux_media.expect("linux-peer missed MediaState"),
+    ] {
+        assert_eq!(m.0, "android-peer");
+        assert_eq!(m.1, "Midnight City");
+        assert_eq!(m.2, "M83");
+        assert_eq!(m.3, "Hurry Up, We're Dreaming");
+        assert!(m.4);
+        assert_eq!(m.5, Some(65));
+    }
+
+    // 2. MediaCommand unicast from win-hub -> android-peer.
+    win_hub
+        .handle
+        .send_payload(
+            Some("android-peer".to_string()),
+            PacketPayload::MediaCommand {
+                command: "set_volume".to_string(),
+                volume_percent: Some(80),
+            },
+        )
+        .await
+        .expect("send MediaCommand failed");
+
+    let cmd = android_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::MediaCommandReceived {
+                from_device_id,
+                command,
+                volume_percent,
+            } => Some((from_device_id.clone(), command.clone(), *volume_percent)),
+            _ => None,
+        })
+        .await
+        .expect("android-peer missed MediaCommand");
+    assert_eq!(cmd.0, "win-hub");
+    assert_eq!(cmd.1, "set_volume");
+    assert_eq!(cmd.2, Some(80));
+
+    // 3. CallState broadcast from android-peer -> win-hub & linux-peer.
+    android_peer
+        .handle
+        .send_payload(
+            None,
+            PacketPayload::CallState {
+                call_id: "call-01".to_string(),
+                state: "ringing".to_string(),
+                caller_name: "Alice".to_string(),
+                caller_number: "+1-555-0100".to_string(),
+            },
+        )
+        .await
+        .expect("send CallState failed");
+
+    let extract_call = |ev: &MeshEvent| match ev {
+        MeshEvent::CallStateUpdated {
+            from_device_id,
+            call_id,
+            state,
+            caller_name,
+            caller_number,
+        } => Some((
+            from_device_id.clone(),
+            call_id.clone(),
+            state.clone(),
+            caller_name.clone(),
+            caller_number.clone(),
+        )),
+        _ => None,
+    };
+    let (hub_call, linux_call) = tokio::join!(
+        win_hub.wait_event(DEFAULT_TIMEOUT, extract_call),
+        linux_peer.wait_event(DEFAULT_TIMEOUT, extract_call),
+    );
+    for c in [
+        hub_call.expect("win-hub missed CallState"),
+        linux_call.expect("linux-peer missed CallState"),
+    ] {
+        assert_eq!(c.0, "android-peer");
+        assert_eq!(c.1, "call-01");
+        assert_eq!(c.2, "ringing");
+        assert_eq!(c.3, "Alice");
+        assert_eq!(c.4, "+1-555-0100");
+    }
+
+    // 4. NotificationAction (inline quick-reply) from linux-peer -> android-peer.
+    linux_peer
+        .handle
+        .send_payload(
+            Some("android-peer".to_string()),
+            PacketPayload::NotificationAction {
+                notif_key: "0|com.whatsapp|1001|null|10234".to_string(),
+                action_id: "reply".to_string(),
+                reply_text: Some("On my way!".to_string()),
+            },
+        )
+        .await
+        .expect("send NotificationAction failed");
+
+    let action = android_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::NotificationActionRequested {
+                from_device_id,
+                notif_key,
+                action_id,
+                reply_text,
+            } => Some((
+                from_device_id.clone(),
+                notif_key.clone(),
+                action_id.clone(),
+                reply_text.clone(),
+            )),
+            _ => None,
+        })
+        .await
+        .expect("android-peer missed NotificationAction");
+    assert_eq!(action.0, "linux-peer");
+    assert_eq!(action.1, "0|com.whatsapp|1001|null|10234");
+    assert_eq!(action.2, "reply");
+    assert_eq!(action.3.as_deref(), Some("On my way!"));
+
+    // 5. RingDevice (Find My Device) from win-hub -> android-peer.
+    win_hub
+        .handle
+        .send_payload(
+            Some("android-peer".to_string()),
+            PacketPayload::RingDevice {
+                enable: true,
+                reason: "Find My Device".to_string(),
+            },
+        )
+        .await
+        .expect("send RingDevice failed");
+
+    let ring = android_peer
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::RingRequested {
+                from_device_id,
+                enable,
+                reason,
+            } => Some((from_device_id.clone(), *enable, reason.clone())),
+            _ => None,
+        })
+        .await
+        .expect("android-peer missed RingDevice");
+    assert_eq!(ring.0, "win-hub");
+    assert!(ring.1);
+    assert_eq!(ring.2, "Find My Device");
+
+    // 6. OpenUrl handoff from linux-peer -> win-hub.
+    linux_peer
+        .handle
+        .send_payload(
+            Some("win-hub".to_string()),
+            PacketPayload::OpenUrl {
+                url: "https://example.com/bifrost-v2".to_string(),
+            },
+        )
+        .await
+        .expect("send OpenUrl failed");
+
+    let open_url = win_hub
+        .wait_event(DEFAULT_TIMEOUT, |ev| match ev {
+            MeshEvent::OpenUrlRequested {
+                from_device_id,
+                url,
+            } => Some((from_device_id.clone(), url.clone())),
+            _ => None,
+        })
+        .await
+        .expect("win-hub missed OpenUrl");
+    assert_eq!(open_url.0, "linux-peer");
+    assert_eq!(open_url.1, "https://example.com/bifrost-v2");
+
+    android_peer.shutdown().await;
+    linux_peer.shutdown().await;
+    win_hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_outbound_queue_and_state_resync_after_reconnect() {
+    init_test_tracing();
+
+    let mut win_hub = TestNode::start_hub(
+        "win-hub",
+        "Windows Hub",
+        PlatformKind::Windows,
+        TEST_PSK,
+        vec![],
+    )
+    .await
+    .expect("failed to start win-hub");
+
+    let hub_url = win_hub.ws_url();
+
+    let linux_peer = TestNode::start_client(
+        "linux-peer",
+        "Linux Client",
+        PlatformKind::Linux,
+        TEST_PSK,
+        vec![hub_url],
+    )
+    .await
+    .expect("failed to start linux-peer");
+
+    wait_for_peer_ids(&win_hub.handle, &["linux-peer"], DEFAULT_TIMEOUT)
+        .await
+        .expect("win-hub did not see linux-peer");
+    wait_for_peer_ids(&linux_peer.handle, &["win-hub"], DEFAULT_TIMEOUT)
+        .await
+        .expect("linux-peer did not see win-hub");
+
+    win_hub.drain_events();
+
+    // Force-drop all connections on linux-peer.
+    linux_peer.handle.force_disconnect_all().await;
+    wait_for_peer_count(&linux_peer.handle, 0, Duration::from_secs(5))
+        .await
+        .expect("linux-peer did not drop to 0 peers after force_disconnect_all");
+
+    // Publish a clipboard update while disconnected (buffered in outbound queue / state tracker).
+    let offline_clip = b"v2-offline-buffered-clipboard-resync".to_vec();
+    let expected_sha = sha256_hex(&offline_clip);
+    let published = linux_peer
+        .handle
+        .publish_local_clipboard(ClipboardMime::PlainText, offline_clip.clone())
+        .await
+        .expect("offline publish_local_clipboard failed");
+    assert!(published);
+
+    // Wait for automatic fast reconnect and automatic delivery of the missed clipboard.
+    let received = win_hub
+        .wait_event(Duration::from_secs(15), |ev| match ev {
+            MeshEvent::ClipboardReceived(payload) if payload.sha256_hex == expected_sha => {
+                Some(payload.clone())
+            }
+            _ => None,
+        })
+        .await
+        .expect("win-hub did not automatically receive offline-buffered clipboard after reconnect");
+    assert_eq!(received.bytes, offline_clip);
+    assert_eq!(received.sha256_hex, expected_sha);
+
+    wait_for_peer_ids(&win_hub.handle, &["linux-peer"], DEFAULT_TIMEOUT)
+        .await
+        .expect("win-hub did not restore linux-peer");
+
+    linux_peer.shutdown().await;
+    win_hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_qr_pairing_and_transport_classification() {
+    init_test_tracing();
+
+    // 1. QrPairingPayload JSON and bifrost://pair?data=... URI round-trip.
+    let payload = QrPairingPayload {
+        v: 2,
+        id: "dev-win-hub".to_string(),
+        name: "Workstation".to_string(),
+        psk: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        urls: vec![
+            "ws://192.168.1.42:9477/v1/bifrost".to_string(),
+            "ws://100.64.0.12:9477/v1/bifrost".to_string(),
+        ],
+    };
+
+    let json = payload.encode_json().expect("encode_json failed");
+    let decoded_from_json = QrPairingPayload::decode_str(&json).expect("decode_str(json) failed");
+    assert_eq!(decoded_from_json, payload);
+
+    let uri = payload.encode_uri().expect("encode_uri failed");
+    assert!(
+        uri.starts_with("bifrost://pair?data="),
+        "URI must start with bifrost://pair?data=, got: {uri}"
+    );
+    let decoded_from_uri = QrPairingPayload::decode_str(&uri).expect("decode_str(uri) failed");
+    assert_eq!(decoded_from_uri, payload);
+
+    // 2. Endpoint transport classification: LAN vs Tailscale vs WAN.
+    assert_eq!(
+        classify_endpoint_transport("ws://127.0.0.1:9477/v1/bifrost"),
+        TransportKind::Lan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://localhost:9477/v1/bifrost"),
+        TransportKind::Lan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://192.168.1.42:9477/v1/bifrost"),
+        TransportKind::Lan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://10.0.0.5:9477/v1/bifrost"),
+        TransportKind::Lan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://172.16.4.10:9477/v1/bifrost"),
+        TransportKind::Lan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://100.64.0.12:9477/v1/bifrost"),
+        TransportKind::Tailscale
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://100.127.255.254:9477/v1/bifrost"),
+        TransportKind::Tailscale
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://workstation.tail1234.ts.net:9477/v1/bifrost"),
+        TransportKind::Tailscale
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://203.0.113.10:9477/v1/bifrost"),
+        TransportKind::Wan
+    );
+    assert_eq!(
+        classify_endpoint_transport("ws://bifrost.example.com:9477/v1/bifrost"),
+        TransportKind::Wan
+    );
+
+    // 3. VideoStreamFrame binary layout & round-trip verification (34-byte header + payload).
+    let expected_hex =
+        "0102030405060708090a0b0c0d0e0f10000000070000019b16bf9930043809600101ffd8ffd9";
+    let vector_frame = VideoStreamFrame {
+        session_id: Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").unwrap(),
+        frame_seq: 7,
+        timestamp_ms: 1_765_613_214_000,
+        width: 1080,
+        height: 2400,
+        codec: VideoCodec::Jpeg,
+        flags: 0x01,
+        data: Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xD9]),
+    };
+    let encoded = vector_frame.encode_body();
+    assert_eq!(encoded.len(), 38);
+    assert_eq!(hex::encode(&encoded), expected_hex);
+    let decoded = VideoStreamFrame::decode_body(&encoded).expect("decode_body failed");
+    assert_eq!(decoded, vector_frame);
 }
