@@ -84,7 +84,7 @@ class BifrostWebSocketClient(
         private const val HEARTBEAT_SCREEN_ON_MS = 20_000L
         private const val HEARTBEAT_SCREEN_OFF_MS = 60_000L
         private const val PONG_TIMEOUT_MS = 15_000L
-        private const val TAILSCALE_STAGGER_MS = 300L
+        private const val TAILSCALE_STAGGER_MS = 750L
         private const val NETWORK_DEBOUNCE_MS = 1_500L
         private const val MAX_SEEN_MSG_IDS = 4_096
         private const val MAX_SEND_QUEUE_BYTES = 4L * 1024L * 1024L
@@ -143,6 +143,7 @@ class BifrostWebSocketClient(
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -153,6 +154,9 @@ class BifrostWebSocketClient(
     private val networkEpoch = AtomicLong(0L)
     private var networkCallbackRegistered = false
 
+    @Volatile
+    private var lastWifiUpgradeAttemptNetwork: Network? = null
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             networkAvailable.value = true
@@ -160,6 +164,9 @@ class BifrostWebSocketClient(
         }
 
         override fun onLost(network: Network) {
+            if (lastWifiUpgradeAttemptNetwork == network) {
+                lastWifiUpgradeAttemptNetwork = null
+            }
             networkAvailable.value = checkNetworkNow()
             onNetworkChanged("onLost")
         }
@@ -168,14 +175,18 @@ class BifrostWebSocketClient(
             networkAvailable.value = checkNetworkNow()
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 currentTransportKind == TransportKind.TAILSCALE &&
+                lastWifiUpgradeAttemptNetwork != network &&
                 configuredEndpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
             ) {
-                // Wi-Fi came back while on Tailscale; re-evaluate to upgrade back to LAN.
+                // Only attempt a Tailscale -> LAN upgrade once per Wi-Fi network instance
+                // so RSSI/bandwidth capability callbacks never flap a healthy Tailscale session.
+                lastWifiUpgradeAttemptNetwork = network
                 onNetworkChanged("wifi_upgrade")
             }
         }
     }
 
+    private val lifecycleLock = Any()
     private var connectionLoopJob: Job? = null
     private var heartbeatJob: Job? = null
     private var networkDebounceJob: Job? = null
@@ -192,6 +203,9 @@ class BifrostWebSocketClient(
 
     @Volatile
     private var configuredEndpoints: List<String> = emptyList()
+
+    @Volatile
+    private var configuredPairingKey: String = ""
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -239,62 +253,76 @@ class BifrostWebSocketClient(
         }
     }
 
-    fun start(endpoints: List<String>, pairingKey: String) {
-        stop()
+    fun start(endpoints: List<String>, pairingKey: String, forceReconnect: Boolean = false) {
         val ordered = orderEndpointsLanFirst(endpoints)
-        configuredEndpoints = ordered
-        if (ordered.isEmpty() || pairingKey.isBlank()) {
-            callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
-            return
-        }
+        synchronized(lifecycleLock) {
+            if (!forceReconnect &&
+                connectionLoopJob?.isActive == true &&
+                configuredEndpoints == ordered &&
+                configuredPairingKey == pairingKey
+            ) {
+                return
+            }
 
-        hasConnectedOnce.set(0)
-        reconnectCounter.set(0)
-        registerNetworkCallback()
+            val hasConfig = ordered.isNotEmpty() && pairingKey.isNotBlank()
+            stopLocked(emitDisconnected = !hasConfig)
+            configuredEndpoints = ordered
+            configuredPairingKey = pairingKey
+            lastWifiUpgradeAttemptNetwork = null
+            if (!hasConfig) {
+                return
+            }
 
-        connectionLoopJob = scope.launch(Dispatchers.IO) {
-            var backoffMs = INITIAL_BACKOFF_MS
+            hasConnectedOnce.set(0)
+            reconnectCounter.set(0)
+            registerNetworkCallback()
 
-            while (isActive) {
-                if (!networkAvailable.value) {
-                    callbacks.onConnectionStateChanged(ConnectionState.WaitingForNetwork())
-                    networkAvailable.first { it }
-                    backoffMs = INITIAL_BACKOFF_MS
-                }
+            connectionLoopJob = scope.launch(Dispatchers.IO) {
+                var backoffMs = INITIAL_BACKOFF_MS
 
-                val epochBefore = networkEpoch.get()
-                val sessionStartMs = System.currentTimeMillis()
-                val session = raceAndConnect(ordered, pairingKey)
-
-                if (session != null) {
-                    if (hasConnectedOnce.getAndSet(1) == 1) {
-                        reconnectCounter.incrementAndGet()
-                    }
-                    try {
-                        session.sessionClosed.await()
-                    } finally {
-                        cleanupSession(session.ws, session.connGen)
-                    }
-                    val durationMs = System.currentTimeMillis() - sessionStartMs
-                    backoffMs = if (durationMs > 5_000L) {
-                        INITIAL_BACKOFF_MS
-                    } else {
-                        (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
-                    }
-                } else {
-                    backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
-                }
-
-                if (isActive) {
-                    // Only report Disconnected when no newer socket generation is active.
-                    if (activeSocketGen == 0L) {
-                        callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
-                    }
-                    // If network changed while connecting/disconnecting, retry immediately.
-                    if (networkEpoch.get() != epochBefore && networkAvailable.value) {
+                while (isActive) {
+                    if (!networkAvailable.value) {
+                        if (activeSocketGen == 0L) {
+                            callbacks.onConnectionStateChanged(ConnectionState.WaitingForNetwork())
+                        }
+                        networkAvailable.first { it }
                         backoffMs = INITIAL_BACKOFF_MS
+                    }
+
+                    val epochBefore = networkEpoch.get()
+                    val sessionStartMs = System.currentTimeMillis()
+                    val session = raceAndConnect(ordered, pairingKey)
+
+                    if (session != null) {
+                        if (hasConnectedOnce.getAndSet(1) == 1) {
+                            reconnectCounter.incrementAndGet()
+                        }
+                        try {
+                            session.sessionClosed.await()
+                        } finally {
+                            cleanupSession(session.ws, session.connGen)
+                        }
+                        val durationMs = System.currentTimeMillis() - sessionStartMs
+                        backoffMs = if (durationMs > 5_000L) {
+                            INITIAL_BACKOFF_MS
+                        } else {
+                            (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+                        }
                     } else {
-                        delay(applyJitter(backoffMs))
+                        backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+                    }
+
+                    if (isActive) {
+                        // Only report Disconnected when no newer socket generation is active.
+                        if (activeSocketGen == 0L) {
+                            callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
+                        }
+                        // If network changed while connecting/disconnecting, retry immediately.
+                        if (networkEpoch.get() != epochBefore && networkAvailable.value) {
+                            backoffMs = INITIAL_BACKOFF_MS
+                        } else {
+                            delay(applyJitter(backoffMs))
+                        }
                     }
                 }
             }
@@ -302,6 +330,12 @@ class BifrostWebSocketClient(
     }
 
     fun stop() {
+        synchronized(lifecycleLock) {
+            stopLocked(emitDisconnected = true)
+        }
+    }
+
+    private fun stopLocked(emitDisconnected: Boolean) {
         connectionLoopJob?.cancel()
         connectionLoopJob = null
         heartbeatJob?.cancel()
@@ -310,6 +344,7 @@ class BifrostWebSocketClient(
         networkDebounceJob = null
         pendingPongDeferred?.cancel()
         pendingPongDeferred = null
+        lastWifiUpgradeAttemptNetwork = null
         val wsToClose = synchronized(txLock) {
             activeSocketGen = 0L
             handshakeComplete = false
@@ -323,7 +358,9 @@ class BifrostWebSocketClient(
         unregisterNetworkCallback()
         synchronized(seenLock) { seenMsgIds.clear() }
         synchronized(replayLock) { replayBuffer.clear() }
-        callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
+        if (emitDisconnected) {
+            callbacks.onConnectionStateChanged(ConnectionState.Disconnected)
+        }
     }
 
     fun sendControlEnvelope(
@@ -527,30 +564,23 @@ class BifrostWebSocketClient(
         }
 
         if (won != null) {
-            val previousWs = synchronized(txLock) {
-                val prev = activeWebSocket
-                activeSocketGen = won.connGen
-                activeWebSocket = won.ws
-                activeCipher = won.cipher
-                currentTransportKind = won.transportKind
-                currentRttMs = null
-                lastRxActivityMs = System.currentTimeMillis()
-                handshakeComplete = true
-                prev
-            }
-            if (previousWs != null && previousWs !== won.ws) {
-                runCatching { previousWs.close(1000, "Superseded by newer session") }
+            if (won.transportKind == TransportKind.LAN) {
+                lastWifiUpgradeAttemptNetwork = null
             }
 
-            callbacks.onConnectionStateChanged(
-                ConnectionState.Connected(won.endpoint, won.serverDeviceId)
-            )
-            callbacks.onHandshakeCompleted(won.endpoint, won.serverDeviceId, won.transportKind)
+            // Active session was already atomically installed under txLock BEFORE AuthConfirm
+            // was sent on the wire, so no early server binary frames (seq=1) could be dropped.
+            if (activeSocketGen == won.connGen && activeWebSocket === won.ws) {
+                callbacks.onConnectionStateChanged(
+                    ConnectionState.Connected(won.endpoint, won.serverDeviceId)
+                )
+                callbacks.onHandshakeCompleted(won.endpoint, won.serverDeviceId, won.transportKind)
 
-            // Flush bounded outbound replay buffer, then trigger state reconciliation.
-            flushReplayBuffer()
-            sendStateSyncRequest()
-            startAdaptiveHeartbeat(won.ws, won.connGen)
+                // Flush bounded outbound replay buffer, then trigger state reconciliation.
+                flushReplayBuffer()
+                sendStateSyncRequest()
+                startAdaptiveHeartbeat(won.ws, won.connGen)
+            }
         }
 
         return won
@@ -682,11 +712,29 @@ class BifrostWebSocketClient(
                         HandshakeMessage.serializer(),
                         confirm,
                     )
-                    webSocket.send(confirmJson)
 
                     val cipher = FrameCipher.newClient(keys)
                     localCipher.set(cipher)
                     localHandshakeDone.set(true)
+
+                    // Atomically install active session BEFORE sending AuthConfirm so the
+                    // server's immediate encrypted PresenceUpdate (seq=1) is never dropped.
+                    val previousWs = synchronized(txLock) {
+                        val prev = activeWebSocket
+                        activeSocketGen = connGen
+                        activeWebSocket = webSocket
+                        activeCipher = cipher
+                        currentTransportKind = transportKind
+                        currentRttMs = null
+                        lastRxActivityMs = System.currentTimeMillis()
+                        handshakeComplete = true
+                        prev
+                    }
+                    if (previousWs != null && previousWs !== webSocket) {
+                        runCatching { previousWs.close(1000, "Superseded by newer session") }
+                    }
+
+                    webSocket.send(confirmJson)
 
                     handshakeResult.complete(
                         ActiveSession(

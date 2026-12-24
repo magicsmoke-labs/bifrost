@@ -43,6 +43,7 @@ import com.bifrost.app.protocol.PacketPayload
 import com.bifrost.app.protocol.TransportKind
 import com.bifrost.app.protocol.VideoStreamFrame
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -282,6 +283,7 @@ class BifrostForegroundService : LifecycleService() {
     private var clipboardTracker: ClipboardTracker? = null
     private var clipboardController: ClipboardController? = null
     private var screenshotObserver: ScreenshotObserver? = null
+    private var connectJob: Job? = null
 
     private var screenOn: Boolean = true
     private var batteryPercent: Int? = null
@@ -413,6 +415,13 @@ class BifrostForegroundService : LifecycleService() {
             scope = lifecycleScope,
             callbacks = object : BifrostWebSocketClient.Callbacks {
                 override fun onConnectionStateChanged(state: ConnectionState) {
+                    if ((state is ConnectionState.Disconnected || state is ConnectionState.WaitingForNetwork) &&
+                        remoteCameraController.isActive
+                    ) {
+                        remoteCameraController.stopPreview(notify = false)
+                        cameraFgsActive = false
+                        refreshForegroundServiceTypes()
+                    }
                     BifrostRepository.updateConnectionState(state, wsClient.reconnectCount())
                     updateForegroundNotification()
                 }
@@ -472,18 +481,30 @@ class BifrostForegroundService : LifecycleService() {
         startForegroundWithTypes(buildServiceNotification())
         BifrostRepository.updateServiceRunning(true)
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        scheduleConnect(forceReconnect = false)
+    }
+
+    private fun scheduleConnect(forceReconnect: Boolean) {
+        if (!forceReconnect && connectJob?.isActive == true) {
+            return
+        }
+        connectJob?.cancel()
+        connectJob = lifecycleScope.launch(Dispatchers.IO) {
             val loaded = BifrostRepository.loadSettings(applicationContext)
             BifrostRepository.setServiceEnabledPersisted(applicationContext, true)
             initClipboardStack(loaded)
-            wsClient.start(loaded.endpoints, loaded.pairingKey)
+            wsClient.start(loaded.endpoints, loaded.pairingKey, forceReconnect = forceReconnect)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
+            ACTION_START -> {
+                scheduleConnect(forceReconnect = false)
+            }
             ACTION_STOP -> {
+                connectJob?.cancel()
                 lifecycleScope.launch(Dispatchers.IO) {
                     BifrostRepository.setServiceEnabledPersisted(applicationContext, false)
                 }
@@ -491,11 +512,7 @@ class BifrostForegroundService : LifecycleService() {
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val settings = BifrostRepository.loadSettings(applicationContext)
-                    initClipboardStack(settings)
-                    wsClient.start(settings.endpoints, settings.pairingKey)
-                }
+                scheduleConnect(forceReconnect = true)
             }
             ACTION_TOGGLE_PAUSE -> {
                 toggleSyncPaused()

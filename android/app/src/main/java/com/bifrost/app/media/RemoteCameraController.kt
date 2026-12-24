@@ -85,6 +85,10 @@ class RemoteCameraController(
             {
                 try {
                     val provider = providerFuture.get()
+                    if (activeSessionId != uuid) {
+                        runCatching { provider.unbindAll() }
+                        return@addListener
+                    }
                     cameraProvider = provider
                     bindCameraUseCases(provider, uuid)
                     onStatusChanged(uuid.toString(), currentFacing, true, null)
@@ -142,7 +146,18 @@ class RemoteCameraController(
         activeSessionId = null
         imageCapture = null
         ContextCompat.getMainExecutor(context).execute {
-            runCatching { cameraProvider?.unbindAll() }
+            val provider = cameraProvider
+            cameraProvider = null
+            if (provider != null) {
+                runCatching { provider.unbindAll() }
+            } else {
+                runCatching {
+                    val future = ProcessCameraProvider.getInstance(context)
+                    if (future.isDone) {
+                        future.get().unbindAll()
+                    }
+                }
+            }
         }
         if (notify && sid != null) {
             onStatusChanged(sid, currentFacing, false, null)

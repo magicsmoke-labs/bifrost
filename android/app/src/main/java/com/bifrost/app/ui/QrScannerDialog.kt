@@ -48,6 +48,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Full-screen Material 3 dialog using CameraX `PreviewView` + `ImageAnalysis` + pure-Java ZXing
@@ -112,8 +113,25 @@ fun QrScannerDialog(
 
                 if (hasCameraPermission) {
                     val executor = remember { Executors.newSingleThreadExecutor() }
-                    DisposableEffect(Unit) {
-                        onDispose { executor.shutdown() }
+                    val isDisposed = remember { AtomicBoolean(false) }
+                    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+
+                    DisposableEffect(lifecycleOwner) {
+                        onDispose {
+                            isDisposed.set(true)
+                            val provider = cameraProviderRef.getAndSet(null)
+                            if (provider != null) {
+                                runCatching { provider.unbindAll() }
+                            } else {
+                                runCatching {
+                                    val future = ProcessCameraProvider.getInstance(context)
+                                    if (future.isDone) {
+                                        future.get().unbindAll()
+                                    }
+                                }
+                            }
+                            executor.shutdownNow()
+                        }
                     }
 
                     Box(
@@ -131,6 +149,11 @@ fun QrScannerDialog(
                                     {
                                         try {
                                             val provider = cameraProviderFuture.get()
+                                            if (isDisposed.get()) {
+                                                runCatching { provider.unbindAll() }
+                                                return@addListener
+                                            }
+                                            cameraProviderRef.set(provider)
                                             val preview = Preview.Builder().build().also {
                                                 it.surfaceProvider = previewView.surfaceProvider
                                             }
@@ -150,7 +173,7 @@ fun QrScannerDialog(
 
                                             analysis.setAnalyzer(executor) { imageProxy ->
                                                 try {
-                                                    if (handledOnce.get()) return@setAnalyzer
+                                                    if (handledOnce.get() || isDisposed.get()) return@setAnalyzer
                                                     val plane = imageProxy.planes[0]
                                                     val buffer = plane.buffer
                                                     val bytes = ByteArray(buffer.remaining())
@@ -182,6 +205,7 @@ fun QrScannerDialog(
                                                         }.getOrNull()
                                                         if (parsed != null && handledOnce.compareAndSet(false, true)) {
                                                             ContextCompat.getMainExecutor(ctx).execute {
+                                                                runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
                                                                 onPayloadScanned(parsed)
                                                             }
                                                         } else if (parsed == null) {
