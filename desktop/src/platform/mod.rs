@@ -32,6 +32,7 @@ pub struct LocalClipboardEvent {
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
+    OpenWindow,
     ToggleWindow,
     TogglePause,
     SendFile {

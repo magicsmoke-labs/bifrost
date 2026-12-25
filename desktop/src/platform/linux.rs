@@ -1179,7 +1179,7 @@ impl Tray for BifrostLinuxTray {
             StandardItem {
                 label: "Open Bifrost Dashboard".to_string(),
                 activate: Box::new(|this: &mut Self| {
-                    let _ = this.cmd_tx.send(TrayCommand::ToggleWindow);
+                    let _ = this.cmd_tx.send(TrayCommand::OpenWindow);
                 }),
                 ..Default::default()
             }

@@ -2,16 +2,15 @@
 
 mod config;
 mod e2e_control;
-mod gui;
 mod logging;
 mod platform;
 mod state;
-mod ui;
+mod tauri_gui;
 
 use anyhow::{Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
 use bifrost_core::mesh::{MeshEvent, MeshNode, MeshNodeConfig, MeshNodeHandle};
-use bifrost_core::protocol::{PacketPayload, PlatformKind, VideoCodec, VideoStreamFrame};
+use bifrost_core::protocol::{PacketPayload, PlatformKind};
 use config::{
     generate_pairing_key, help_text, init_config_file, load_config, parse_env_args, CliAction,
     APP_NAME, APP_VERSION,
@@ -22,9 +21,9 @@ use platform::{
 };
 use sha2::{Digest, Sha256};
 use state::{
-    ActiveCallState, AppSharedState, CameraSessionState, DecodedVideoFrame, MirroredNotification,
-    RemoteMediaState, ScreenSessionState, SharedState, TransferDirection, TransferRecord,
-    TransferState, UiAction,
+    now_epoch_ms, ActiveCallState, AppSharedState, CameraSessionState, EncodedVideoFrame,
+    MirroredNotification, RemoteMediaState, ScreenSessionState, SharedState, TransferDirection,
+    TransferRecord, TransferState, UiAction,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -94,7 +93,7 @@ async fn refresh_tray_and_state(
     if let Ok(mut guard) = shared.lock() {
         guard.peers = peers.clone();
         guard.sync_paused = sync_paused;
-        guard.request_repaint();
+        guard.notify_state_changed();
     }
     tray_updater(TraySnapshot {
         local_device_name: local_device_name.to_string(),
@@ -110,24 +109,6 @@ async fn resolve_peer_name(mesh: &MeshNodeHandle, device_id: &str) -> String {
         .find(|p| p.device_id == device_id)
         .map(|p| p.device_name)
         .unwrap_or_else(|| device_id.to_string())
-}
-
-fn decode_video_frame(frame: &VideoStreamFrame) -> Option<DecodedVideoFrame> {
-    let img = match frame.codec {
-        VideoCodec::Jpeg => {
-            image::load_from_memory_with_format(&frame.data, image::ImageFormat::Jpeg).ok()?
-        }
-        VideoCodec::Png => {
-            image::load_from_memory_with_format(&frame.data, image::ImageFormat::Png).ok()?
-        }
-        VideoCodec::H264AnnexB => return None,
-    };
-    let rgba = img.to_rgba8();
-    Some(DecodedVideoFrame {
-        width: rgba.width() as usize,
-        height: rgba.height() as usize,
-        rgba: rgba.into_raw(),
-    })
 }
 
 fn main() -> Result<()> {
@@ -192,12 +173,14 @@ fn main() -> Result<()> {
                     true,
                     e2e_control_port,
                     shared,
+                    ui_action_tx,
                     ui_action_rx,
                 ))
             } else {
                 let shared_bg = Arc::clone(&shared);
                 let cfg_bg = cfg.clone();
                 let config_path_bg = config_path.clone();
+                let ui_action_tx_bg = ui_action_tx.clone();
                 let daemon_thread = std::thread::Builder::new()
                     .name("bifrost-tokio-daemon".to_string())
                     .spawn(move || {
@@ -217,6 +200,7 @@ fn main() -> Result<()> {
                             false,
                             e2e_control_port,
                             shared_bg,
+                            ui_action_tx_bg,
                             ui_action_rx,
                         )) {
                             error!(error = %err, "Bifrost daemon exited with error");
@@ -224,8 +208,8 @@ fn main() -> Result<()> {
                     })
                     .context("Failed to spawn Tokio daemon thread")?;
 
-                let gui_res = gui::run_gui(Arc::clone(&shared), ui_action_tx.clone(), minimized);
-                // Signal daemon to exit cleanly once the GUI closes.
+                let gui_res = tauri_gui::run_gui(Arc::clone(&shared), ui_action_tx.clone(), minimized);
+                // Signal daemon to exit cleanly if Tauri event loop ever returns.
                 let _ = ui_action_tx.send(UiAction::Quit);
                 let _ = daemon_thread.join();
                 gui_res
@@ -240,6 +224,7 @@ async fn run_daemon(
     headless: bool,
     e2e_control_port: Option<u16>,
     shared: SharedState,
+    ui_action_tx: mpsc::UnboundedSender<UiAction>,
     mut ui_action_rx: mpsc::UnboundedReceiver<UiAction>,
 ) -> Result<()> {
     let enable_tray = cfg.enable_tray && !headless;
@@ -292,6 +277,7 @@ async fn run_daemon(
             port,
             mesh.clone(),
             Arc::clone(&shared),
+            ui_action_tx.clone(),
             shutdown_tx.clone(),
         )
         .await
@@ -369,10 +355,11 @@ async fn run_daemon(
 
             Some(tray_cmd) = runtime.tray_cmd_rx.recv() => {
                 match tray_cmd {
+                    TrayCommand::OpenWindow => {
+                        tauri_gui::open_or_focus_dashboard_window(&shared);
+                    }
                     TrayCommand::ToggleWindow => {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.toggle_window();
-                        }
+                        tauri_gui::toggle_dashboard_window(&shared, &ui_action_tx);
                     }
                     TrayCommand::TogglePause => {
                         let next_paused = !mesh.is_sync_paused().await;
@@ -393,9 +380,6 @@ async fn run_daemon(
                     }
                     TrayCommand::Quit => {
                         info!("Quit requested from system tray");
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.request_quit();
-                        }
                         break;
                     }
                 }
@@ -411,6 +395,25 @@ async fn run_daemon(
                             refresh_tray_and_state(&mesh, &cfg.device_name, &runtime.tray_updater, &shared).await;
                         }
                     }
+                    UiAction::StopLocalRing => {
+                        runtime.ring_controller.stop();
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.ring_active = false;
+                            guard.status_banner = None;
+                            guard.notify_state_changed();
+                        }
+                    }
+                    UiAction::CopyLocalText(text) => {
+                        let bytes = text.into_bytes();
+                        let sha = hex::encode(Sha256::digest(&bytes));
+                        let payload = ClipboardPayload {
+                            mime: ClipboardMime::PlainText,
+                            bytes,
+                            sha256_hex: sha,
+                        };
+                        let writer = Arc::clone(&runtime.clipboard_writer);
+                        let _ = tokio::task::spawn_blocking(move || writer.write_clipboard(&payload)).await;
+                    }
                     UiAction::CopyClipboardEntry { mime, bytes } => {
                         let sha = hex::encode(Sha256::digest(&bytes));
                         let payload = ClipboardPayload {
@@ -425,7 +428,7 @@ async fn run_daemon(
                     UiAction::ClearClipboardHistory => {
                         if let Ok(mut guard) = shared.lock() {
                             guard.clipboard_history.clear();
-                            guard.request_repaint();
+                            guard.notify_state_changed();
                         }
                     }
                     UiAction::SendFile { path, target_device_id } => {
@@ -475,7 +478,7 @@ async fn run_daemon(
                                 last_frame: None,
                                 error: None,
                             });
-                            guard.request_repaint();
+                            guard.notify_state_changed();
                         }
                         let _ = mesh
                             .send_payload(
@@ -497,7 +500,7 @@ async fn run_daemon(
                             if let Some(s) = guard.screen_session.as_mut() {
                                 s.active = false;
                             }
-                            guard.request_repaint();
+                            guard.notify_state_changed();
                         }
                         let _ = mesh
                             .send_payload(
@@ -546,7 +549,7 @@ async fn run_daemon(
                                 last_frame: None,
                                 error: None,
                             });
-                            guard.request_repaint();
+                            guard.notify_state_changed();
                         }
                         let _ = mesh
                             .send_payload(
@@ -567,7 +570,7 @@ async fn run_daemon(
                             if let Some(c) = guard.camera_session.as_mut() {
                                 c.active = false;
                             }
-                            guard.request_repaint();
+                            guard.notify_state_changed();
                         }
                         let _ = mesh
                             .send_payload(
@@ -640,6 +643,24 @@ async fn run_daemon(
                         }
                         let _ = mesh.dismiss_notification(notif_key).await;
                     }
+                    UiAction::ClearAllNotifications => {
+                        let keys: Vec<String> = if let Ok(mut guard) = shared.lock() {
+                            let all = guard
+                                .notifications
+                                .iter()
+                                .filter(|n| n.dismissible)
+                                .map(|n| n.notif_key.clone())
+                                .collect();
+                            guard.notifications.clear();
+                            guard.notify_state_changed();
+                            all
+                        } else {
+                            Vec::new()
+                        };
+                        for k in keys {
+                            let _ = mesh.dismiss_notification(k).await;
+                        }
+                    }
                     UiAction::ReplyNotification { target_device_id, notif_key, reply_text } => {
                         let _ = mesh
                             .send_payload(
@@ -656,7 +677,7 @@ async fn run_daemon(
                         if state == "dismiss" || state == "decline" {
                             if let Ok(mut guard) = shared.lock() {
                                 guard.active_call = None;
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         let _ = mesh
@@ -689,7 +710,7 @@ async fn run_daemon(
                                 cfg = new_cfg.clone();
                                 if let Ok(mut guard) = shared.lock() {
                                     guard.config = new_cfg;
-                                    guard.request_repaint();
+                                    guard.notify_state_changed();
                                 }
                                 info!(path = %config_path.display(), "Saved updated settings to bifrost.toml");
                             }
@@ -784,6 +805,7 @@ async fn run_daemon(
                                     body: body.clone(),
                                     dismissible,
                                     can_reply: true,
+                                    received_at_ms: now_epoch_ms(),
                                 });
                             }
                             if cfg.enable_notifications {
@@ -916,32 +938,39 @@ async fn run_daemon(
                                         s.quality = quality;
                                     }
                                 }
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         MeshEvent::ScreenFrameReceived { from_device_id, frame } => {
-                            let shared_c = Arc::clone(&shared);
                             let session_str = frame.session_id.to_string();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Some(decoded) = decode_video_frame(&frame) {
-                                    if let Ok(mut guard) = shared_c.lock() {
-                                        let sess = guard.screen_session.get_or_insert_with(|| ScreenSessionState {
-                                            peer_device_id: from_device_id,
-                                            session_id: session_str,
-                                            active: true,
-                                            max_width: decoded.width as u16,
-                                            fps: 20,
-                                            quality: 70,
-                                            frame_counter: 0,
-                                            last_frame: None,
-                                            error: None,
-                                        });
-                                        sess.frame_counter = sess.frame_counter.saturating_add(1);
-                                        sess.last_frame = Some(decoded);
-                                        guard.request_repaint();
-                                    }
+                            if let Ok(mut guard) = shared.lock() {
+                                if !guard.is_window_open() {
+                                    continue;
                                 }
-                            });
+                                let width = frame.width;
+                                let height = frame.height;
+                                let codec = frame.codec;
+                                let encoded = EncodedVideoFrame {
+                                    width,
+                                    height,
+                                    data: frame.data,
+                                };
+                                let sess = guard.screen_session.get_or_insert_with(|| ScreenSessionState {
+                                    peer_device_id: from_device_id,
+                                    session_id: session_str.clone(),
+                                    active: true,
+                                    max_width: width,
+                                    fps: 20,
+                                    quality: 70,
+                                    frame_counter: 0,
+                                    last_frame: None,
+                                    error: None,
+                                });
+                                sess.frame_counter = sess.frame_counter.saturating_add(1);
+                                let seq = sess.frame_counter;
+                                sess.last_frame = Some(encoded);
+                                guard.notify_stream_frame("screen", &session_str, seq, width, height, codec);
+                            }
                         }
                         MeshEvent::InputEventReceived { from_device_id, kind, .. } => {
                             debug!(from = %from_device_id, kind = %kind, "Received remote input event");
@@ -965,31 +994,38 @@ async fn run_daemon(
                                         c.error = error;
                                     }
                                 }
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         MeshEvent::CameraFrameReceived { from_device_id, frame } => {
-                            let shared_c = Arc::clone(&shared);
                             let session_str = frame.session_id.to_string();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Some(decoded) = decode_video_frame(&frame) {
-                                    if let Ok(mut guard) = shared_c.lock() {
-                                        let sess = guard.camera_session.get_or_insert_with(|| CameraSessionState {
-                                            peer_device_id: from_device_id,
-                                            session_id: session_str,
-                                            active: true,
-                                            facing: "back".to_string(),
-                                            quality: 75,
-                                            frame_counter: 0,
-                                            last_frame: None,
-                                            error: None,
-                                        });
-                                        sess.frame_counter = sess.frame_counter.saturating_add(1);
-                                        sess.last_frame = Some(decoded);
-                                        guard.request_repaint();
-                                    }
+                            if let Ok(mut guard) = shared.lock() {
+                                if !guard.is_window_open() {
+                                    continue;
                                 }
-                            });
+                                let width = frame.width;
+                                let height = frame.height;
+                                let codec = frame.codec;
+                                let encoded = EncodedVideoFrame {
+                                    width,
+                                    height,
+                                    data: frame.data,
+                                };
+                                let sess = guard.camera_session.get_or_insert_with(|| CameraSessionState {
+                                    peer_device_id: from_device_id,
+                                    session_id: session_str.clone(),
+                                    active: true,
+                                    facing: "back".to_string(),
+                                    quality: 75,
+                                    frame_counter: 0,
+                                    last_frame: None,
+                                    error: None,
+                                });
+                                sess.frame_counter = sess.frame_counter.saturating_add(1);
+                                let seq = sess.frame_counter;
+                                sess.last_frame = Some(encoded);
+                                guard.notify_stream_frame("camera", &session_str, seq, width, height, codec);
+                            }
                         }
                         MeshEvent::MediaStateUpdated {
                             from_device_id,
@@ -1008,7 +1044,7 @@ async fn run_daemon(
                                     is_playing,
                                     volume_percent,
                                 });
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         MeshEvent::MediaCommandReceived { from_device_id, command, volume_percent } => {
@@ -1039,7 +1075,7 @@ async fn run_daemon(
                                         caller_number,
                                     });
                                 }
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         MeshEvent::RingRequested { from_device_id, enable, reason } => {
@@ -1052,7 +1088,7 @@ async fn run_daemon(
                                 } else {
                                     None
                                 };
-                                guard.request_repaint();
+                                guard.notify_state_changed();
                             }
                         }
                         MeshEvent::OpenUrlRequested { from_device_id, url } => {
@@ -1061,7 +1097,7 @@ async fn run_daemon(
                                 Ok(validated) => {
                                     if let Ok(mut guard) = shared.lock() {
                                         guard.last_opened_url = Some(validated);
-                                        guard.request_repaint();
+                                        guard.notify_state_changed();
                                     }
                                 }
                                 Err(err) => {
@@ -1116,6 +1152,9 @@ async fn run_daemon(
     mesh.shutdown().await;
     (runtime.shutdown)();
     info!("Bifrost Desktop stopped cleanly");
+    if !headless {
+        tauri_gui::request_app_exit(&shared);
+    }
     Ok(())
 }
 
@@ -1154,7 +1193,7 @@ fn spawn_file_send(
                             final_path: Some(path),
                         },
                     );
-                    guard.request_repaint();
+                    guard.notify_state_changed();
                 }
             }
             Err(err) => {

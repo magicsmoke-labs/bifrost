@@ -1,16 +1,26 @@
 use crate::config::DesktopConfig;
 use bifrost_core::clipboard::ClipboardMime;
 use bifrost_core::mesh::PeerInfo;
-use bifrost_core::protocol::PacketPayload;
-use eframe::egui;
+use bifrost_core::protocol::{PacketPayload, VideoCodec};
+use bytes::Bytes;
+use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
 
 pub const MAX_CLIPBOARD_HISTORY: usize = 50;
 pub const MAX_TRANSFER_HISTORY: usize = 50;
 pub const MAX_NOTIFICATIONS: usize = 100;
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct ClipboardHistoryItem {
@@ -20,6 +30,7 @@ pub struct ClipboardHistoryItem {
     pub bytes: Vec<u8>,
     pub text_preview: Option<String>,
     pub from_device: String,
+    pub captured_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +70,7 @@ pub struct MirroredNotification {
     pub body: String,
     pub dismissible: bool,
     pub can_reply: bool,
+    pub received_at_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -80,11 +92,13 @@ pub struct RemoteMediaState {
     pub volume_percent: Option<u8>,
 }
 
+/// Zero-copy compressed video frame (JPEG/PNG) forwarded directly to the OS WebView's
+/// hardware-accelerated `createImageBitmap` pipeline without CPU RGBA decoding.
 #[derive(Debug, Clone)]
-pub struct DecodedVideoFrame {
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
+pub struct EncodedVideoFrame {
+    pub width: u16,
+    pub height: u16,
+    pub data: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +110,7 @@ pub struct ScreenSessionState {
     pub fps: u8,
     pub quality: u8,
     pub frame_counter: u64,
-    pub last_frame: Option<DecodedVideoFrame>,
+    pub last_frame: Option<EncodedVideoFrame>,
     pub error: Option<String>,
 }
 
@@ -108,8 +122,23 @@ pub struct CameraSessionState {
     pub facing: String,
     pub quality: u8,
     pub frame_counter: u64,
-    pub last_frame: Option<DecodedVideoFrame>,
+    pub last_frame: Option<EncodedVideoFrame>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StateUpdatedPayload {
+    revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StreamFramePayload<'a> {
+    kind: &'a str,
+    session_id: &'a str,
+    frame_seq: u64,
+    width: u16,
+    height: u16,
+    codec: &'a str,
 }
 
 pub struct AppSharedState {
@@ -141,12 +170,12 @@ pub struct AppSharedState {
     pub last_opened_url: Option<String>,
     pub status_banner: Option<String>,
 
-    pub gui_visible: bool,
-    pub gui_hwnd: isize,
-    pub gui_pending_visibility: Option<bool>,
-    pub gui_quit_requested: bool,
+    pub revision: u64,
     pub last_progress_repaint: Option<Instant>,
-    pub egui_ctx: Option<egui::Context>,
+    pub window_open: Arc<AtomicBool>,
+    pub quit_requested: Arc<AtomicBool>,
+    pub frontend_ready_count: Arc<AtomicU64>,
+    pub app_handle: Option<AppHandle>,
 }
 
 impl AppSharedState {
@@ -174,100 +203,74 @@ impl AppSharedState {
             ring_active: false,
             last_opened_url: None,
             status_banner: None,
-            gui_visible: false,
-            gui_hwnd: 0,
-            gui_pending_visibility: None,
-            gui_quit_requested: false,
+            revision: 0,
             last_progress_repaint: None,
-            egui_ctx: None,
+            window_open: Arc::new(AtomicBool::new(false)),
+            quit_requested: Arc::new(AtomicBool::new(false)),
+            frontend_ready_count: Arc::new(AtomicU64::new(0)),
+            app_handle: None,
         }
     }
 
-    /// Requests a UI repaint only when the GUI viewport is currently visible.
-    pub fn request_repaint(&self) {
-        if self.gui_visible {
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
+    pub fn is_window_open(&self) -> bool {
+        self.window_open.load(Ordering::Acquire)
+    }
+
+    pub fn set_window_open(&self, open: bool) {
+        self.window_open.store(open, Ordering::Release);
+    }
+
+    pub fn set_app_handle(&mut self, handle: AppHandle) {
+        self.app_handle = Some(handle);
+    }
+
+    /// Notifies the React frontend ONLY when the WebView window is currently open.
+    /// Does zero IPC serialization when minimized to tray (WebView destroyed).
+    pub fn notify_state_changed(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        if self.is_window_open() {
+            if let Some(handle) = &self.app_handle {
+                let _ = handle.emit(
+                    "bifrost://state-updated",
+                    StateUpdatedPayload {
+                        revision: self.revision,
+                    },
+                );
             }
         }
     }
 
-    /// Unconditionally wakes the GUI event loop (used for tray toggle / quit lifecycle signals).
-    pub fn request_lifecycle_wake(&self) {
-        if let Some(ctx) = &self.egui_ctx {
-            ctx.request_repaint();
+    /// Emits a tiny metadata ping for a new video frame ONLY when the WebView window is open.
+    pub fn notify_stream_frame(
+        &self,
+        kind: &str,
+        session_id: &str,
+        frame_seq: u64,
+        width: u16,
+        height: u16,
+        codec: VideoCodec,
+    ) {
+        if !self.is_window_open() {
+            return;
         }
-    }
-
-    /// Toggles GUI window visibility cleanly, using native Win32 ShowWindow/InvalidateRect
-    /// on Windows because `ctx.request_repaint()` alone does not wake a hidden HWND.
-    pub fn toggle_window(&mut self) {
-        #[cfg(target_os = "windows")]
-        let currently_visible = if self.gui_hwnd != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(
-                    self.gui_hwnd as windows_sys::Win32::Foundation::HWND,
-                ) != 0
-            }
-        } else {
-            self.gui_visible
+        let codec_str = match codec {
+            VideoCodec::Jpeg => "jpeg",
+            VideoCodec::Png => "png",
+            VideoCodec::H264AnnexB => return,
         };
-        #[cfg(not(target_os = "windows"))]
-        let currently_visible = self.gui_visible;
-
-        let next_visible = !currently_visible;
-        self.gui_visible = next_visible;
-        self.gui_pending_visibility = Some(next_visible);
-        tracing::info!(
-            gui_hwnd = self.gui_hwnd,
-            currently_visible,
-            next_visible,
-            "Toggling Bifrost Desktop GUI window"
-        );
-
-        #[cfg(target_os = "windows")]
-        if self.gui_hwnd != 0 {
-            use windows_sys::Win32::Foundation::HWND;
-            use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-            };
-            let hwnd = self.gui_hwnd as HWND;
-            unsafe {
-                if next_visible {
-                    ShowWindow(hwnd, SW_SHOW);
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                } else {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-            }
+        if let Some(handle) = &self.app_handle {
+            let _ = handle.emit(
+                "bifrost://stream-frame",
+                StreamFramePayload {
+                    kind,
+                    session_id,
+                    frame_seq,
+                    width,
+                    height,
+                    codec: codec_str,
+                },
+            );
         }
-
-        if let Some(ctx) = &self.egui_ctx {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(next_visible));
-            if next_visible {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            ctx.request_repaint();
-        }
-    }
-
-    /// Signals the GUI to exit cleanly, posting `WM_CLOSE` on Windows so even a hidden window wakes.
-    pub fn request_quit(&mut self) {
-        self.gui_quit_requested = true;
-        self.gui_visible = false;
-        #[cfg(target_os = "windows")]
-        if self.gui_hwnd != 0 {
-            use windows_sys::Win32::Foundation::HWND;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-            unsafe {
-                PostMessageW(self.gui_hwnd as HWND, WM_CLOSE, 0, 0);
-            }
-        }
-        self.request_lifecycle_wake();
     }
 
     pub fn push_clipboard_entry(
@@ -288,10 +291,9 @@ impl AppSharedState {
         self.last_clipboard_text = text_preview.clone();
         self.clipboard_count = self.clipboard_count.saturating_add(1);
 
-        // Avoid pushing consecutive exact duplicates into history list.
         if let Some(front) = self.clipboard_history.front() {
             if front.sha256 == sha256 {
-                self.request_repaint();
+                self.notify_state_changed();
                 return;
             }
         }
@@ -306,11 +308,12 @@ impl AppSharedState {
             bytes,
             text_preview,
             from_device,
+            captured_at_ms: now_epoch_ms(),
         });
         while self.clipboard_history.len() > MAX_CLIPBOARD_HISTORY {
             self.clipboard_history.pop_back();
         }
-        self.request_repaint();
+        self.notify_state_changed();
     }
 
     pub fn upsert_incoming_progress(
@@ -340,13 +343,13 @@ impl AppSharedState {
         let elapsed = entry.started_at.elapsed().as_secs_f64().max(0.05);
         entry.speed_mbps = (received_bytes as f64) / (1024.0 * 1024.0) / elapsed;
         let now = Instant::now();
-        let should_repaint = self
+        let should_notify = self
             .last_progress_repaint
             .map(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(80))
             .unwrap_or(true);
-        if should_repaint {
+        if should_notify {
             self.last_progress_repaint = Some(now);
-            self.request_repaint();
+            self.notify_state_changed();
         }
     }
 
@@ -387,7 +390,7 @@ impl AppSharedState {
         while self.transfer_history.len() > MAX_TRANSFER_HISTORY {
             self.transfer_history.pop_back();
         }
-        self.request_repaint();
+        self.notify_state_changed();
     }
 
     pub fn push_notification(&mut self, notif: MirroredNotification) {
@@ -397,12 +400,12 @@ impl AppSharedState {
         while self.notifications.len() > MAX_NOTIFICATIONS {
             self.notifications.pop_back();
         }
-        self.request_repaint();
+        self.notify_state_changed();
     }
 
     pub fn remove_notification(&mut self, notif_key: &str) {
         self.notifications.retain(|n| n.notif_key != notif_key);
-        self.request_repaint();
+        self.notify_state_changed();
     }
 }
 
@@ -411,6 +414,8 @@ pub type SharedState = Arc<Mutex<AppSharedState>>;
 #[derive(Debug, Clone)]
 pub enum UiAction {
     TogglePause,
+    StopLocalRing,
+    CopyLocalText(String),
     CopyClipboardEntry {
         mime: ClipboardMime,
         bytes: Vec<u8>,
@@ -475,6 +480,7 @@ pub enum UiAction {
     DismissNotification {
         notif_key: String,
     },
+    ClearAllNotifications,
     ReplyNotification {
         target_device_id: String,
         notif_key: String,

@@ -906,7 +906,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWindowState) {
     match chosen {
         0 => {}
         MENU_ID_OPEN_DASHBOARD => {
-            let _ = state.cmd_tx.send(TrayCommand::ToggleWindow);
+            let _ = state.cmd_tx.send(TrayCommand::OpenWindow);
         }
         MENU_ID_TOGGLE_PAUSE => {
             let _ = state.cmd_tx.send(TrayCommand::TogglePause);
@@ -1024,13 +1024,21 @@ fn spawn_tray_thread(
         .spawn(move || unsafe {
             let hinstance = GetModuleHandleW(null());
             let class_name = to_wide_null("BifrostTrayWindowClass");
+            let app_icon = {
+                let embedded = LoadIconW(hinstance, IDI_APPLICATION);
+                if !embedded.is_null() {
+                    embedded
+                } else {
+                    LoadIconW(null_mut(), IDI_APPLICATION)
+                }
+            };
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(tray_wndproc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinstance,
-                hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+                hIcon: app_icon,
                 hCursor: null_mut(),
                 hbrBackground: null_mut(),
                 lpszMenuName: null(),
@@ -1068,7 +1076,7 @@ fn spawn_tray_thread(
             nid.uID = TRAY_ICON_ID;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            nid.hIcon = app_icon;
             copy_wide_into(&mut nid.szTip, "Bifrost — Multi-Device Sync");
 
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {

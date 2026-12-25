@@ -46,6 +46,20 @@ function Invoke-WorkspaceCargo {
 }
 
 if (-not $SkipBuild) {
+    $UiPkg = Join-Path -Path $RepoRoot -ChildPath "desktop\ui\package.json"
+    if (Test-Path -LiteralPath "$UiPkg") {
+        Write-Host "==> Building Desktop React/Tailwind UI (desktop/ui)..."
+        $NpmWrapper = Join-Path -Path $RepoRoot -ChildPath ".toolchain\invoke-npm.ps1"
+        if (Test-Path -LiteralPath "$NpmWrapper") {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$NpmWrapper" --prefix (Join-Path -Path $RepoRoot -ChildPath "desktop\ui") run build
+        } else {
+            & npm.cmd --prefix (Join-Path -Path $RepoRoot -ChildPath "desktop\ui") run build
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "Desktop UI build failed with exit code $LASTEXITCODE."
+        }
+    }
+
     Write-Host "==> Building bifrost-desktop (release)..."
     Push-Location -LiteralPath "$RepoRoot"
     try {

@@ -1,4 +1,5 @@
-use crate::state::SharedState;
+use crate::state::{SharedState, UiAction};
+use crate::tauri_gui;
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -159,10 +160,16 @@ fn default_screen_quality() -> u8 {
     70
 }
 
+#[derive(Deserialize)]
+struct WindowActionReq {
+    action: String,
+}
+
 async fn handle_request(
     req: HttpRequest,
     mesh: &MeshNodeHandle,
     shared: &SharedState,
+    action_tx: &mpsc::UnboundedSender<UiAction>,
     shutdown_tx: &mpsc::UnboundedSender<()>,
 ) -> (u16, &'static str, Value) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -199,6 +206,9 @@ async fn handle_request(
                     s.received_acks.clone(),
                     s.ring_active,
                     s.last_opened_url.clone(),
+                    s.is_window_open(),
+                    s.frontend_ready_count
+                        .load(std::sync::atomic::Ordering::Acquire),
                 )
             });
             let (
@@ -211,6 +221,8 @@ async fn handle_request(
                 received_acks,
                 ring_active,
                 last_opened_url,
+                gui_window_open,
+                frontend_ready_count,
             ) = snap.unwrap_or_default();
 
             (
@@ -229,6 +241,8 @@ async fn handle_request(
                     "received_acks": received_acks,
                     "ring_active": ring_active,
                     "last_opened_url": last_opened_url,
+                    "gui_window_open": gui_window_open,
+                    "frontend_ready_count": frontend_ready_count,
                 }),
             )
         }
@@ -388,6 +402,37 @@ async fn handle_request(
                 ),
             }
         }
+        ("POST", "/window") => {
+            let parsed: WindowActionReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        400,
+                        "Bad Request",
+                        json!({ "ok": false, "error": format!("Invalid JSON: {err}") }),
+                    );
+                }
+            };
+            match parsed.action.as_str() {
+                "open" => {
+                    tauri_gui::open_or_focus_dashboard_window(shared);
+                    (200, "OK", json!({ "ok": true, "action": "open" }))
+                }
+                "close" => {
+                    tauri_gui::close_and_destroy_dashboard_window(shared, action_tx);
+                    (200, "OK", json!({ "ok": true, "action": "close" }))
+                }
+                "toggle" => {
+                    tauri_gui::toggle_dashboard_window(shared, action_tx);
+                    (200, "OK", json!({ "ok": true, "action": "toggle" }))
+                }
+                other => (
+                    400,
+                    "Bad Request",
+                    json!({ "ok": false, "error": format!("Unknown window action '{other}'") }),
+                ),
+            }
+        }
         ("POST", "/drop-peers") => {
             mesh.force_disconnect_all().await;
             (200, "OK", json!({ "ok": true }))
@@ -409,6 +454,7 @@ pub async fn spawn_e2e_control_server(
     port: u16,
     mesh: MeshNodeHandle,
     shared: SharedState,
+    action_tx: mpsc::UnboundedSender<UiAction>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 ) -> Result<SocketAddr> {
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -429,13 +475,14 @@ pub async fn spawn_e2e_control_server(
             };
             let mesh_c = mesh.clone();
             let shared_c = shared.clone();
+            let action_c = action_tx.clone();
             let shutdown_c = shutdown_tx.clone();
             tokio::spawn(async move {
                 match read_http_request(&mut stream).await {
                     Ok(Some(req)) => {
                         debug!(peer = %peer, method = %req.method, path = %req.path, "E2E control request");
                         let (status, reason, body) =
-                            handle_request(req, &mesh_c, &shared_c, &shutdown_c).await;
+                            handle_request(req, &mesh_c, &shared_c, &action_c, &shutdown_c).await;
                         write_json_response(&mut stream, status, reason, &body).await;
                     }
                     Ok(None) => {}

@@ -48,6 +48,20 @@ $Artifacts = @()
 if (-not $SkipRust) {
     Push-Location $RepoRoot
     try {
+        $UiPkg = Join-Path $RepoRoot "desktop\ui\package.json"
+        if (Test-Path $UiPkg) {
+            Write-Host "==> Building Desktop React/Tailwind UI (desktop/ui)..."
+            $NpmWrapper = Join-Path $RepoRoot ".toolchain\invoke-npm.ps1"
+            if (Test-Path $NpmWrapper) {
+                & powershell.exe -ExecutionPolicy Bypass -File $NpmWrapper --prefix (Join-Path $RepoRoot "desktop\ui") run build
+            } else {
+                & npm.cmd --prefix (Join-Path $RepoRoot "desktop\ui") run build
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "Desktop UI build failed with exit code $LASTEXITCODE."
+            }
+        }
+
         Write-Host "==> Building Rust workspace (release)..."
         $buildCode = Invoke-WorkspaceCargo -CargoArgs @("build", "--release", "--workspace")
         if ($buildCode -ne 0) {
