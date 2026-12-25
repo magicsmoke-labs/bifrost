@@ -47,6 +47,7 @@ pub struct BifrostApp {
     action_tx: mpsc::UnboundedSender<UiAction>,
     active_tab: NavTab,
     window_visible: bool,
+    pending_initial_hide: bool,
     quit_requested: bool,
 
     // Mesh Hub per-peer URL handoff inputs
@@ -96,18 +97,11 @@ impl BifrostApp {
         apply_hyperos_theme(&cc.egui_ctx);
 
         let gui_hwnd = find_own_gui_hwnd();
-        if start_minimized {
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            #[cfg(target_os = "windows")]
-            if gui_hwnd != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        gui_hwnd as windows_sys::Win32::Foundation::HWND,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                    );
-                }
-            }
-        }
+        tracing::info!(
+            start_minimized,
+            gui_hwnd,
+            "Initialized BifrostApp GUI viewport"
+        );
 
         let initial_cfg = {
             let mut guard = shared.lock().expect("shared state mutex poisoned");
@@ -125,6 +119,7 @@ impl BifrostApp {
             action_tx,
             active_tab: NavTab::MeshHub,
             window_visible: !start_minimized,
+            pending_initial_hide: start_minimized,
             quit_requested: false,
             url_inputs: HashMap::new(),
             url_modal_peer: None,
@@ -178,6 +173,22 @@ impl BifrostApp {
             }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return false;
+        }
+
+        // eframe 0.29 unconditionally calls `window.set_visible(true)` inside
+        // `EpiIntegration::post_rendering` at the end of Frame 1, right BEFORE
+        // `handle_viewport_output`. Emitting `ViewportCommand::Visible(false)` INSIDE
+        // Frame 1's `update()` guarantees `handle_viewport_output` immediately hides
+        // the window again when launched with `--minimized` (and we still render Frame 1
+        // below so no blank rectangle ever appears).
+        if self.pending_initial_hide {
+            self.pending_initial_hide = false;
+            self.window_visible = false;
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.gui_visible = false;
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return true;
         }
 
         if let Some(vis) = pending_vis {

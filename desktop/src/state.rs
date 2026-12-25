@@ -218,6 +218,12 @@ impl AppSharedState {
         let next_visible = !currently_visible;
         self.gui_visible = next_visible;
         self.gui_pending_visibility = Some(next_visible);
+        tracing::info!(
+            gui_hwnd = self.gui_hwnd,
+            currently_visible,
+            next_visible,
+            "Toggling Bifrost Desktop GUI window"
+        );
 
         #[cfg(target_os = "windows")]
         if self.gui_hwnd != 0 {
@@ -239,7 +245,14 @@ impl AppSharedState {
             }
         }
 
-        self.request_lifecycle_wake();
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(next_visible));
+            if next_visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            ctx.request_repaint();
+        }
     }
 
     /// Signals the GUI to exit cleanly, posting `WM_CLOSE` on Windows so even a hidden window wakes.
