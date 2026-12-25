@@ -17,6 +17,11 @@
     powershell -ExecutionPolicy Bypass -File ".\.toolchain\invoke-cargo.ps1" build --release -p bifrost-desktop
     ```
     *Note:* `cargo test --workspace` binds loopback TCP sockets and requires `BypassSandbox: true` on Windows; `cargo check` and `cargo build` run cleanly inside the sandbox.
+  - **Desktop Frontend (`desktop/ui`):**
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File ".\.toolchain\invoke-npm.ps1" --prefix "desktop\ui" test
+    powershell -ExecutionPolicy Bypass -File ".\.toolchain\invoke-npm.ps1" --prefix "desktop\ui" run build
+    ```
   - **Android Gradle** (`JAVA_HOME = G:\Program Files\Android\Android Studio\jbr`, `ANDROID_HOME = G:\AppData\Local\Android\SDK`, cache in `.toolchain\gradle`):
     ```powershell
     powershell -ExecutionPolicy Bypass -File ".\.toolchain\invoke-gradle.ps1" testDebugUnitTest assembleDebug
@@ -32,10 +37,10 @@
 
 | Path | Role | Key Files |
 |---|---|---|
-| `Cargo.toml` | Rust workspace root (`core`, `desktop`, `tests`) | Uses `eframe 0.29` with `wgpu` backend (`default_fonts`, `wgpu`, `x11`, `wayland`). |
+| `Cargo.toml` | Rust workspace root (`core`, `desktop`, `tests`) | Uses `tauri 2` (`custom-protocol`) for `bifrost-desktop` on OS built-in WebView (Edge WebView2 / WebKitGTK). |
 | `docs/` | Architecture, wire protocol, and handoff | `ARCHITECTURE.md`, `PROTOCOL.md` (locked v2 byte-exact contract), `HANDOFF.md` (this file). |
 | `core/` | Shared Rust library (`bifrost-core`) | `protocol.rs` (21 payloads, QR URI, transport classification), `crypto.rs` (X25519+PSK+HKDF-SHA256, directional AES-256-GCM), `clipboard.rs` (SHA-256 + Lamport + origin dedup, 16 MiB cap), `transfer.rs` (64 KiB streaming chunked file drop), `mesh.rs` (multi-device hub/relay router, Ping/Pong dead-peer detection, offline replay queue). |
-| `desktop/` | Windows + Linux daemon & native `egui`/`wgpu` GUI (`bifrost-desktop`) | `main.rs` (Windows GUI subsystem + `AttachConsole` for CLI flags + Tokio daemon thread), `gui.rs` (6-view dashboard + `wgpu` `AutoVsync` + Win32 HWND lifecycle), `ui/mod.rs` (Apple/HyperOS Obsidian dark palette `#0D0F14`/`#161A22`, system sans fonts, sidebar pills, empty states), `state.rs` (`AppSharedState`, Win32 `toggle_window`/`request_quit`, visibility-gated repaints), `config.rs`, `logging.rs` (rotating file log `%LOCALAPPDATA%\bifrost\bifrost.log`), `e2e_control.rs`, `platform/windows.rs` (Win32 `AddClipboardFormatListener`, tray icon, WinRT Toast + SMTC), `platform/linux.rs` (Wayland `wlr-data-control`/X11 `XFixes`, D-Bus notify, MPRIS, `ksni` tray). |
+| `desktop/` | Windows + Linux daemon & Tauri v2 OS-WebView GUI (`bifrost-desktop`) | `main.rs` (Windows GUI subsystem + `AttachConsole` for CLI flags + Tokio daemon thread), `tauri_gui.rs` (Tauri v2 IPC bridge, destroy-on-close WebView lifecycle, Rust SVG QR, binary frame responses), `ui/` (lightweight React 18 + TypeScript + Tailwind 3.4 6-view Obsidian Glass frontend embedded into binary via `tauri.conf.json`), `state.rs` (`AppSharedState`, zero-copy `EncodedVideoFrame`, `window_open`-gated push events), `config.rs`, `logging.rs` (rotating file log `%LOCALAPPDATA%\bifrost\bifrost.log`), `e2e_control.rs`, `platform/windows.rs` (Win32 `AddClipboardFormatListener`, tray icon, WinRT Toast + SMTC), `platform/linux.rs` (Wayland `wlr-data-control`/X11 `XFixes`, D-Bus notify, MPRIS, `ksni` tray). |
 | `android/` | Kotlin + Jetpack Compose Android app (`com.bifrost.app`) | `service/BifrostForegroundService.kt` (single battery-optimized `LifecycleService`), `service/BifrostWebSocketClient.kt` (OkHttp + X25519/AES-GCM + LAN/Tailscale racing + NetworkCallback), `service/BifrostRepository.kt` (DataStore + `StateFlow`s), `service/BifrostNotificationListenerService.kt`, `service/RingAlertManager.kt`, `clipboard/` (LSPosed -> Root `su`+`app_process` -> Fallback + `ScreenshotObserver` for HyperOS), `media/` (`ScreenMirrorStreamer`, `RemoteInputInjector`, `RemoteCameraController`, `BifrostInputAccessibilityService`), `ui/` (`BifrostApp.kt`, `MeshTab.kt`, `PairingTab.kt`, `SetupTab.kt`, `QrScannerDialog.kt`). |
 | `tests/` | Multi-node Rust integration suite (`bifrost-tests`) | `tests/multi_node_mesh.rs` (12 integration tests covering 3-node mesh, text/PNG/12 MiB clipboard, zero loops, chunked file relay, v2 streaming/media/call/ring/URL/QR/reconnect). |
 | `scripts/` | Installers & E2E runner | `scripts/windows/install-windows.ps1` (installs to `%LOCALAPPDATA%\Bifrost\bifrost-desktop.exe`, registers HKCU Run `--minimized` + AUMID), `scripts/linux/`, `scripts/test-e2e-emulator.ps1`. |
@@ -94,8 +99,9 @@
 - **Latest Commit:** `2a70a74` on `main` (clean except untracked `.agents/`).
 - **Test Status (all passing):**
   - `cargo check --workspace --all-targets`: 0 errors, 0 warnings.
-  - `cargo test --workspace`: 53/53 passed (`27` core + `14` desktop + `12` multi-node integration).
-  - `cargo build --release -p bifrost-desktop`: `target\release\bifrost-desktop.exe` (`SUBSYSTEM=2`, `wgpu`).
+  - `cargo test --workspace`: 57/57 passed (`27` core + `18` desktop + `12` multi-node integration).
+  - `desktop/ui` Vitest: 4/4 passed; Vite production bundle ~72 KB gzipped.
+  - `cargo build --release -p bifrost-desktop`: `target\release\bifrost-desktop.exe` (14.21 MB, `SUBSYSTEM=2`, Tauri v2 OS WebView2, 0 MB WebView RAM when minimized to tray).
   - `./gradlew --no-daemon testDebugUnitTest assembleDebug`: `BUILD SUCCESSFUL`, APK at `android/app/build/outputs/apk/debug/app-debug.apk`.
 - **Installed Desktop Binary:** `%LOCALAPPDATA%\Bifrost\bifrost-desktop.exe` (installed via `.\scripts\windows\install-windows.ps1 -SkipBuild`), config at `%APPDATA%\Bifrost\bifrost.toml`, logs at `%LOCALAPPDATA%\bifrost\bifrost.log`.
 

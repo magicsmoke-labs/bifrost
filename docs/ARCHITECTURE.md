@@ -13,10 +13,10 @@
 - When CLI flags (`--generate-key`, `--init-config`, `--help`, `--version`, `--headless`) are passed from an existing terminal, `desktop/src/main.rs` checks `GetStdHandle(STD_OUTPUT_HANDLE)` — preserving redirected pipes while calling `AttachConsole(ATTACH_PARENT_PROCESS)` when interactive so CLI output prints cleanly.
 - `desktop/src/logging.rs`: Rotating file logger writing to `%LOCALAPPDATA%\bifrost\bifrost.log` (Windows) or `~/.local/state/bifrost/bifrost.log` (Linux), rotating to `.log.1` at `5 MiB` (overridable via `--log-file <path>`).
 
-### 2.2 Native `eframe`/`egui` Dark-Mode GUI (`desktop/src/gui.rs`)
-- Compiled directly into `bifrost-desktop` using `eframe` + `glow` (tiny footprint, fast compile, zero WebView/Electron bloat).
-- **Close-to-Tray Lifecycle**: Closing the window intercepts `close_requested()` via `ViewportCommand::CancelClose` + `ViewportCommand::Visible(false)` (`0%` idle GPU/CPU while hidden). Left-clicking the system tray icon toggles visibility; only `"Quit Bifrost"` in the tray menu exits the daemon.
-- `--minimized` starts hidden in tray (used by logon autostart); `--headless` runs without GUI (servers/CI/E2E).
+### 2.2 Tauri v2 OS-WebView Dark-Mode GUI (`desktop/src/tauri_gui.rs` + `desktop/ui/`)
+- Built with **Tauri v2** (`wry` + `tao`) using the OS built-in WebView (Microsoft Edge WebView2 on Windows, WebKitGTK on Linux — zero bundled Chromium) with a lightweight React 18 + TypeScript + Tailwind CSS frontend embedded into `bifrost-desktop` (~72 KB gzipped).
+- **Destroy-on-Close System Tray Lifecycle**: Closing the window destroys the `WebviewWindow` and its OS WebView child processes (`0` `msedgewebview2.exe` processes / `0 MB` WebView RAM while minimized to tray), automatically stops active screen/camera streams, and keeps the daemon alive via `RunEvent::ExitRequested` (`api.prevent_exit()`). Left-clicking the system tray icon toggles a fresh WebView window on demand; only `"Quit Bifrost"` exits the daemon cleanly.
+- `--minimized` starts in the tray with 0 WebView windows spawned; `--headless` runs without GUI (servers/CI/E2E).
 - **6 Built-In Views**:
   1. **Mesh Hub (Devices)**: Live cards with OS, battery %, charging state, LAN/Tailscale transport badge, RTT `ms`, and quick actions (Mirror Screen, Send File, Remote Camera, Find/Ring Device, Open URL).
   2. **Clipboard Hub**: Bidirectional text + PNG image thumbnail history with 1-click re-copy, clear, and pause toggle.
