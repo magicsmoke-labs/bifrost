@@ -371,8 +371,7 @@ async fn run_daemon(
                 match tray_cmd {
                     TrayCommand::ToggleWindow => {
                         if let Ok(mut guard) = shared.lock() {
-                            guard.gui_toggle_requested = true;
-                            guard.request_lifecycle_wake();
+                            guard.toggle_window();
                         }
                     }
                     TrayCommand::TogglePause => {
@@ -395,8 +394,7 @@ async fn run_daemon(
                     TrayCommand::Quit => {
                         info!("Quit requested from system tray");
                         if let Ok(mut guard) = shared.lock() {
-                            guard.gui_quit_requested = true;
-                            guard.request_lifecycle_wake();
+                            guard.request_quit();
                         }
                         break;
                     }

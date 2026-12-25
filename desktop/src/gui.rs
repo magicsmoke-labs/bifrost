@@ -95,9 +95,24 @@ impl BifrostApp {
     ) -> Self {
         apply_hyperos_theme(&cc.egui_ctx);
 
+        let gui_hwnd = find_own_gui_hwnd();
+        if start_minimized {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            #[cfg(target_os = "windows")]
+            if gui_hwnd != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        gui_hwnd as windows_sys::Win32::Foundation::HWND,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+            }
+        }
+
         let initial_cfg = {
             let mut guard = shared.lock().expect("shared state mutex poisoned");
             guard.egui_ctx = Some(cc.egui_ctx.clone());
+            guard.gui_hwnd = gui_hwnd;
             guard.gui_visible = !start_minimized;
             guard.config.clone()
         };
@@ -143,13 +158,16 @@ impl BifrostApp {
     }
 
     fn handle_lifecycle(&mut self, ctx: &egui::Context) -> bool {
-        let (toggle_req, quit_req) = {
+        let (pending_vis, quit_req, hwnd) = {
             if let Ok(mut guard) = self.shared.lock() {
-                let t = std::mem::take(&mut guard.gui_toggle_requested);
+                if guard.gui_hwnd == 0 {
+                    guard.gui_hwnd = find_own_gui_hwnd();
+                }
+                let pv = guard.gui_pending_visibility.take();
                 let q = guard.gui_quit_requested;
-                (t, q)
+                (pv, q, guard.gui_hwnd)
             } else {
-                (false, false)
+                (None, false, 0)
             }
         };
 
@@ -162,15 +180,16 @@ impl BifrostApp {
             return false;
         }
 
-        if toggle_req {
-            self.window_visible = !self.window_visible;
+        if let Some(vis) = pending_vis {
+            self.window_visible = vis;
             if let Ok(mut guard) = self.shared.lock() {
-                guard.gui_visible = self.window_visible;
+                guard.gui_visible = vis;
             }
-            ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
-            if self.window_visible {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(vis));
+            if vis {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.request_repaint();
             }
         }
 
@@ -181,7 +200,33 @@ impl BifrostApp {
             if let Ok(mut guard) = self.shared.lock() {
                 guard.gui_visible = false;
             }
+            #[cfg(target_os = "windows")]
+            if hwnd != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd as windows_sys::Win32::Foundation::HWND,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+            }
             return false;
+        }
+
+        // If Windows made the window visible externally (e.g. startup/Alt-Tab/taskbar),
+        // never skip rendering and leave a black rectangle: sync visibility and paint!
+        #[cfg(target_os = "windows")]
+        if !self.window_visible && hwnd != 0 {
+            let os_visible = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                    hwnd as windows_sys::Win32::Foundation::HWND,
+                ) != 0
+            };
+            if os_visible {
+                self.window_visible = true;
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.gui_visible = true;
+                }
+            }
         }
 
         self.window_visible
@@ -1519,6 +1564,10 @@ impl BifrostApp {
 }
 
 impl eframe::App for BifrostApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_WINDOW.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.handle_lifecycle(ctx) {
             return;
@@ -1655,6 +1704,56 @@ fn update_video_texture(
     } else {
         *slot = Some(ctx.load_texture(name, color_img, TextureOptions::LINEAR));
     }
+}
+
+/// Locates this process's own `"Bifrost Desktop"` Win32 HWND so tray clicks can
+/// reliably show/hide/invalidate the window even when hidden from `winit`.
+#[cfg(target_os = "windows")]
+fn find_own_gui_hwnd() -> isize {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct SearchCtx {
+        pid: u32,
+        target_title: Vec<u16>,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 && buf[..len as usize] == ctx.target_title[..] {
+            ctx.found = hwnd as isize;
+            return 0;
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        pid: std::process::id(),
+        target_title: std::ffi::OsStr::new("Bifrost Desktop")
+            .encode_wide()
+            .collect(),
+        found: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut SearchCtx as LPARAM);
+    }
+    ctx.found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_own_gui_hwnd() -> isize {
+    0
 }
 
 /// Runs the native `eframe`/`egui` GUI on the main thread using the `wgpu` backend

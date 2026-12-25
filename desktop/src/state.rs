@@ -142,7 +142,8 @@ pub struct AppSharedState {
     pub status_banner: Option<String>,
 
     pub gui_visible: bool,
-    pub gui_toggle_requested: bool,
+    pub gui_hwnd: isize,
+    pub gui_pending_visibility: Option<bool>,
     pub gui_quit_requested: bool,
     pub last_progress_repaint: Option<Instant>,
     pub egui_ctx: Option<egui::Context>,
@@ -174,7 +175,8 @@ impl AppSharedState {
             last_opened_url: None,
             status_banner: None,
             gui_visible: false,
-            gui_toggle_requested: false,
+            gui_hwnd: 0,
+            gui_pending_visibility: None,
             gui_quit_requested: false,
             last_progress_repaint: None,
             egui_ctx: None,
@@ -195,6 +197,64 @@ impl AppSharedState {
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
+    }
+
+    /// Toggles GUI window visibility cleanly, using native Win32 ShowWindow/InvalidateRect
+    /// on Windows because `ctx.request_repaint()` alone does not wake a hidden HWND.
+    pub fn toggle_window(&mut self) {
+        #[cfg(target_os = "windows")]
+        let currently_visible = if self.gui_hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                    self.gui_hwnd as windows_sys::Win32::Foundation::HWND,
+                ) != 0
+            }
+        } else {
+            self.gui_visible
+        };
+        #[cfg(not(target_os = "windows"))]
+        let currently_visible = self.gui_visible;
+
+        let next_visible = !currently_visible;
+        self.gui_visible = next_visible;
+        self.gui_pending_visibility = Some(next_visible);
+
+        #[cfg(target_os = "windows")]
+        if self.gui_hwnd != 0 {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+            };
+            let hwnd = self.gui_hwnd as HWND;
+            unsafe {
+                if next_visible {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+
+        self.request_lifecycle_wake();
+    }
+
+    /// Signals the GUI to exit cleanly, posting `WM_CLOSE` on Windows so even a hidden window wakes.
+    pub fn request_quit(&mut self) {
+        self.gui_quit_requested = true;
+        self.gui_visible = false;
+        #[cfg(target_os = "windows")]
+        if self.gui_hwnd != 0 {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            unsafe {
+                PostMessageW(self.gui_hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+        self.request_lifecycle_wake();
     }
 
     pub fn push_clipboard_entry(

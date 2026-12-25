@@ -61,7 +61,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
     WNDCLASSW,
 };
 
@@ -966,7 +966,7 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_TRAY_CALLBACK => {
             let mouse_msg = (lparam as u32) & 0xFFFF;
-            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+            if mouse_msg == WM_LBUTTONUP {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
                 if !ptr.is_null() {
                     let _ = (*ptr).cmd_tx.send(TrayCommand::ToggleWindow);
