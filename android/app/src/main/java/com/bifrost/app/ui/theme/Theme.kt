@@ -1,75 +1,153 @@
 package com.bifrost.app.ui.theme
 
-import android.os.Build
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 
+/**
+ * Bifrost "Continuity Glass" theme — Apple Continuity / Xiaomi HyperOS
+ * interconnect aesthetic: deep obsidian base, translucent glass surfaces,
+ * hairline borders, crisp tight typography.
+ *
+ * The app is intentionally dark-first so the glass surfaces read correctly
+ * and match the desktop dashboard.
+ */
 private val BifrostDarkColors = darkColorScheme(
-    primary = Color(0xFF7DD3FC),
-    onPrimary = Color(0xFF003547),
-    primaryContainer = Color(0xFF004D66),
-    onPrimaryContainer = Color(0xFFC6EBFF),
-    secondary = Color(0xFFA5B4FC),
-    onSecondary = Color(0xFF1E1B4B),
-    secondaryContainer = Color(0xFF312E81),
-    onSecondaryContainer = Color(0xFFE0E7FF),
-    tertiary = Color(0xFF6EE7B7),
-    onTertiary = Color(0xFF003826),
-    background = Color(0xFF0D1117),
-    onBackground = Color(0xFFE6EDF3),
-    surface = Color(0xFF161B22),
-    onSurface = Color(0xFFE6EDF3),
-    surfaceVariant = Color(0xFF21262D),
-    onSurfaceVariant = Color(0xFF9BA5B4),
-    outline = Color(0xFF3B434E),
-    error = Color(0xFFFCA5A5),
+    primary = Continuity.Blue,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFF0A3A6B),
+    onPrimaryContainer = Color(0xFFD6E8FF),
+    secondary = Continuity.Teal,
+    onSecondary = Color(0xFF00262E),
+    secondaryContainer = Color(0x2640C8E0),
+    onSecondaryContainer = Color(0xFFCFF4FB),
+    tertiary = Continuity.Green,
+    onTertiary = Color(0xFF00290F),
+    tertiaryContainer = Color(0x2630D158),
+    onTertiaryContainer = Color(0xFFB9F5C8),
+    background = Continuity.Base,
+    onBackground = Continuity.TextPrimary,
+    surface = Continuity.Base,
+    onSurface = Continuity.TextPrimary,
+    surfaceVariant = Color(0xFF1A202E),
+    onSurfaceVariant = Continuity.TextSecondary,
+    surfaceTint = Color.Transparent,
+    surfaceContainerLowest = Color(0xFF080A0F),
+    surfaceContainerLow = Color(0xFF10141C),
+    surfaceContainer = Color(0xFF131823),
+    surfaceContainerHigh = Color(0xFF1A202E),
+    surfaceContainerHighest = Color(0xFF222A3B),
+    inverseSurface = Color(0xFFE8ECF2),
+    inverseOnSurface = Color(0xFF131823),
+    outline = Color(0x33FFFFFF),
+    outlineVariant = Color(0x14FFFFFF),
+    error = Continuity.Red,
+    onError = Color.White,
+    errorContainer = Color(0x33FF453A),
+    onErrorContainer = Color(0xFFFFDAD6),
+    scrim = Color(0xCC000000),
 )
 
-private val BifrostLightColors = lightColorScheme(
-    primary = Color(0xFF0369A1),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD9F2FF),
-    onPrimaryContainer = Color(0xFF001F2E),
-    secondary = Color(0xFF4F46E5),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFE0E7FF),
-    onSecondaryContainer = Color(0xFF1E1B4B),
-    tertiary = Color(0xFF047857),
-    onTertiary = Color(0xFFFFFFFF),
-    background = Color(0xFFF6F8FA),
-    onBackground = Color(0xFF111827),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF111827),
-    surfaceVariant = Color(0xFFEAEFF5),
-    onSurfaceVariant = Color(0xFF4B5563),
-    outline = Color(0xFFD1D5DB),
-    error = Color(0xFFDC2626),
+private val SystemSans = FontFamily.SansSerif
+
+private val BifrostTypography = Typography().run {
+    copy(
+        headlineMedium = headlineMedium.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 28.sp,
+            letterSpacing = (-0.6).sp,
+        ),
+        headlineSmall = headlineSmall.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.4).sp,
+        ),
+        titleLarge = titleLarge.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.3).sp,
+        ),
+        titleMedium = titleMedium.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp,
+            letterSpacing = (-0.15).sp,
+        ),
+        titleSmall = titleSmall.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.05).sp,
+        ),
+        bodyLarge = bodyLarge.copy(fontFamily = SystemSans, letterSpacing = 0.sp),
+        bodyMedium = bodyMedium.copy(fontFamily = SystemSans, letterSpacing = 0.sp),
+        bodySmall = bodySmall.copy(
+            fontFamily = SystemSans,
+            letterSpacing = 0.05.sp,
+            lineHeight = 17.sp,
+        ),
+        labelLarge = labelLarge.copy(
+            fontFamily = SystemSans,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.sp,
+        ),
+        labelMedium = labelMedium.copy(fontFamily = SystemSans, fontWeight = FontWeight.Medium),
+        labelSmall = labelSmall.copy(fontFamily = SystemSans, letterSpacing = 0.3.sp),
+    )
+}
+
+/** Small uppercase section header style (iOS grouped-list style). */
+val SectionLabelStyle = TextStyle(
+    fontFamily = SystemSans,
+    fontWeight = FontWeight.SemiBold,
+    fontSize = 11.sp,
+    letterSpacing = 1.1.sp,
+)
+
+private val BifrostShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(22.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 @Composable
 fun BifrostTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    @Suppress("UNUSED_PARAMETER") darkTheme: Boolean = isSystemInDarkTheme(),
+    @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            // Dark glass UI → always light system-bar icons.
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
         }
-        darkTheme -> BifrostDarkColors
-        else -> BifrostLightColors
     }
 
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = BifrostDarkColors,
+        typography = BifrostTypography,
+        shapes = BifrostShapes,
         content = content,
     )
 }

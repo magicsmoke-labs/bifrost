@@ -10,15 +10,30 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -32,6 +47,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -40,6 +60,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bifrost.app.protocol.QrPairingPayload
+import com.bifrost.app.ui.theme.Continuity
+import com.bifrost.app.ui.theme.IconTile
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -94,22 +116,35 @@ fun QrScannerDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            shape = MaterialTheme.shapes.large,
-            tonalElevation = 6.dp,
+            shape = RoundedCornerShape(26.dp),
+            color = Color(0xF5111622),
+            border = BorderStroke(1.dp, Continuity.HairlineStrong),
+            tonalElevation = 0.dp,
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text(
-                    text = "Scan Desktop QR Code",
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.QrCodeScanner,
+                        tint = Continuity.Blue,
+                        size = 40.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Scan Desktop QR Code",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Continuity.TextPrimary,
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
 
                 if (hasCameraPermission) {
                     val executor = remember { Executors.newSingleThreadExecutor() }
@@ -134,10 +169,13 @@ fun QrScannerDialog(
                         }
                     }
 
+                    val viewfinderShape = RoundedCornerShape(18.dp)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp),
+                            .height(320.dp)
+                            .clip(viewfinderShape)
+                            .border(1.dp, Continuity.HairlineStrong, viewfinderShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         AndroidView(
@@ -237,24 +275,85 @@ fun QrScannerDialog(
                                 previewView
                             },
                         )
+
+                        // Subtle Continuity reticle + animated scan beam
+                        QrViewfinderOverlay(modifier = Modifier.fillMaxSize())
                     }
                 } else {
                     Button(
                         onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Continuity.Blue,
+                            contentColor = Color.White,
+                        ),
                     ) {
                         Text("Grant Camera Permission")
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
                 OutlinedButton(
                     onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Continuity.HairlineStrong),
                 ) {
-                    Text("Cancel")
+                    Text("Cancel", color = Continuity.TextPrimary)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun QrViewfinderOverlay(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "qrScan")
+    val scanY by transition.animateFloat(
+        initialValue = 0.16f,
+        targetValue = 0.84f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "scanLineY",
+    )
+
+    Canvas(modifier = modifier) {
+        val frameSize = minOf(size.width, size.height) * 0.68f
+        val left = (size.width - frameSize) / 2f
+        val top = (size.height - frameSize) / 2f
+        val right = left + frameSize
+        val bottom = top + frameSize
+        val cornerLen = frameSize * 0.14f
+        val stroke = 3.dp.toPx()
+        val bracketColor = Continuity.Blue
+
+        // Top-left
+        drawLine(bracketColor, Offset(left, top + cornerLen), Offset(left, top), stroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(left, top), Offset(left + cornerLen, top), stroke, StrokeCap.Round)
+        // Top-right
+        drawLine(bracketColor, Offset(right - cornerLen, top), Offset(right, top), stroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(right, top), Offset(right, top + cornerLen), stroke, StrokeCap.Round)
+        // Bottom-left
+        drawLine(bracketColor, Offset(left, bottom - cornerLen), Offset(left, bottom), stroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(left, bottom), Offset(left + cornerLen, bottom), stroke, StrokeCap.Round)
+        // Bottom-right
+        drawLine(bracketColor, Offset(right - cornerLen, bottom), Offset(right, bottom), stroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(right, bottom), Offset(right, bottom - cornerLen), stroke, StrokeCap.Round)
+
+        // Subtle sweeping scan beam
+        val beamY = top + frameSize * scanY
+        drawLine(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, Continuity.Teal.copy(alpha = 0.75f), Color.Transparent),
+                startX = left + stroke * 2,
+                endX = right - stroke * 2,
+            ),
+            start = Offset(left + stroke * 2, beamY),
+            end = Offset(right - stroke * 2, beamY),
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
     }
 }

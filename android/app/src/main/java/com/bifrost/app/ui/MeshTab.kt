@@ -1,41 +1,56 @@
 package com.bifrost.app.ui
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.BatteryStd
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Laptop
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +61,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +74,13 @@ import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ConnectionState
 import com.bifrost.app.service.PeerInfo
 import com.bifrost.app.service.TransferProgressState
+import com.bifrost.app.ui.theme.Continuity
+import com.bifrost.app.ui.theme.GlassCard
+import com.bifrost.app.ui.theme.GlassPill
+import com.bifrost.app.ui.theme.IconTile
+import com.bifrost.app.ui.theme.SectionHeader
+import com.bifrost.app.ui.theme.continuitySwitchColors
+import com.bifrost.app.ui.theme.glassCardColors
 
 @Composable
 fun MeshTab(
@@ -77,36 +102,60 @@ fun MeshTab(
         selectedTargetId = null
     }
 
+    val heroColor = when {
+        syncPaused && connectionState is ConnectionState.Connected -> Continuity.Amber
+        connectionState is ConnectionState.Connected -> Continuity.Green
+        connectionState is ConnectionState.Connecting -> Continuity.Amber
+        else -> Continuity.Gray
+    }
+    val animatedHero by animateColorAsState(heroColor, tween(500), label = "heroColor")
+
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Spacer(modifier = Modifier.height(4.dp)) }
-
-        if (ringActive) {
-            item {
-                Card(
+        item(key = "ring") {
+            AnimatedVisibility(
+                visible = ringActive,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                    ),
+                    colors = glassCardColors(Continuity.Red.copy(alpha = 0.16f)),
+                    borderColor = Continuity.Red.copy(alpha = 0.35f),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(Continuity.Red.copy(alpha = 0.25f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.NotificationsActive,
+                                contentDescription = null,
+                                tint = Color(0xFFFFDAD6),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
                         Text(
                             text = "Find My Device is ringing!",
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = Color(0xFFFFDAD6),
+                            modifier = Modifier.weight(1f),
                         )
-                        Button(onClick = { BifrostForegroundService.stopRinging(context) }) {
+                        Button(
+                            onClick = { BifrostForegroundService.stopRinging(context) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Continuity.Red),
+                        ) {
                             Text("Stop")
                         }
                     }
@@ -114,52 +163,85 @@ fun MeshTab(
             }
         }
 
-        // Service & Connection Control Card
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                ),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = when (val st = connectionState) {
-                                    is ConnectionState.Connected -> "Connected to ${st.serverDeviceId}"
-                                    is ConnectionState.Connecting -> "Connecting..."
-                                    is ConnectionState.WaitingForNetwork -> "Waiting for Network"
-                                    ConnectionState.Disconnected -> "Mesh Offline"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = when (val st = connectionState) {
-                                    is ConnectionState.Connected -> st.endpoint
-                                    is ConnectionState.Connecting -> st.endpoint
-                                    is ConnectionState.WaitingForNetwork -> st.reason
-                                    ConnectionState.Disconnected ->
-                                        if (settings.pairingKey.isBlank()) {
-                                            "Configure endpoint & pairing key in Pairing tab"
-                                        } else {
-                                            "Service stopped"
-                                        }
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+        // "This phone" Continuity hero card — service & connection control
+        item(key = "hero") {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Box {
+                    // Ambient status glow
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (-30).dp, y = (-40).dp)
+                            .size(160.dp)
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(animatedHero.copy(alpha = 0.22f), Color.Transparent),
+                                ),
+                                CircleShape,
+                            ),
+                    )
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box {
+                                IconTile(
+                                    icon = Icons.Filled.PhoneAndroid,
+                                    tint = Continuity.TextPrimary,
+                                    size = 48.dp,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .offset(x = 3.dp, y = 3.dp)
+                                        .size(15.dp)
+                                        .background(Continuity.Base, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(9.dp)
+                                            .background(animatedHero, CircleShape),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when (val st = connectionState) {
+                                        is ConnectionState.Connected -> "Connected to ${st.serverDeviceId}"
+                                        is ConnectionState.Connecting -> "Connecting..."
+                                        is ConnectionState.WaitingForNetwork -> "Waiting for Network"
+                                        ConnectionState.Disconnected -> "Mesh Offline"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = when (val st = connectionState) {
+                                        is ConnectionState.Connected -> st.endpoint
+                                        is ConnectionState.Connecting -> st.endpoint
+                                        is ConnectionState.WaitingForNetwork -> st.reason
+                                        ConnectionState.Disconnected ->
+                                            if (settings.pairingKey.isBlank()) {
+                                                "Configure endpoint & pairing key in Pairing tab"
+                                            } else {
+                                                "Service stopped"
+                                            }
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = Continuity.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
 
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
 
                         Button(
                             onClick = {
@@ -175,6 +257,19 @@ fun MeshTab(
                                     BifrostForegroundService.startService(context)
                                 }
                             },
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            shape = RoundedCornerShape(50),
+                            colors = if (serviceRunning) {
+                                ButtonDefaults.buttonColors(
+                                    containerColor = Continuity.GlassFillStrong,
+                                    contentColor = Continuity.TextPrimary,
+                                )
+                            } else {
+                                ButtonDefaults.buttonColors(
+                                    containerColor = Continuity.Blue,
+                                    contentColor = Color.White,
+                                )
+                            },
                         ) {
                             Icon(
                                 imageVector = if (serviceRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
@@ -184,73 +279,107 @@ fun MeshTab(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(if (serviceRunning) "Stop" else "Start")
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider()
-                    Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
+                        HorizontalDivider(color = Continuity.Hairline)
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("Pause Sync", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                text = "Mode: ${clipStatus.activeMode}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Pause Sync", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "Mode: ${clipStatus.activeMode}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Continuity.TextTertiary,
+                                )
+                            }
+                            Switch(
+                                checked = syncPaused,
+                                onCheckedChange = { BifrostForegroundService.togglePause(context) },
+                                colors = continuitySwitchColors(Continuity.Amber),
                             )
                         }
-                        Switch(
-                            checked = syncPaused,
-                            onCheckedChange = { BifrostForegroundService.togglePause(context) },
-                        )
-                    }
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                    OutlinedButton(
-                        onClick = {
-                            val ok = BifrostForegroundService.captureClipboardNow(context)
-                            Toast.makeText(
-                                context,
-                                if (ok) "Clipboard pushed to mesh" else "Clipboard unchanged or service not running",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        },
-                        enabled = serviceRunning,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ContentPaste,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Push Clipboard Now")
+                        OutlinedButton(
+                            onClick = {
+                                val ok = BifrostForegroundService.captureClipboardNow(context)
+                                Toast.makeText(
+                                    context,
+                                    if (ok) "Clipboard pushed to mesh" else "Clipboard unchanged or service not running",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            },
+                            enabled = serviceRunning,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentPaste,
+                                contentDescription = null,
+                                tint = Continuity.Teal,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Push Clipboard Now", color = Continuity.TextPrimary)
+                        }
                     }
                 }
             }
         }
 
-        // File Drop Card
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
+        // Connected Peers
+        item(key = "peersHeader") {
+            SectionHeader("Connected Devices (${peers.size})")
+        }
+
+        if (peers.isEmpty()) {
+            item(key = "peersEmpty") {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconTile(icon = Icons.Filled.Laptop, tint = Continuity.Blue, size = 40.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = "No peers online yet. Start Bifrost on your Windows or Linux desktop and connect.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(peers, key = { it.deviceId }) { peer ->
+                PeerCard(peer, modifier = Modifier.animateItem())
+            }
+        }
+
+        // File Drop
+        item(key = "fileHeader") { SectionHeader("File Drop") }
+        item(key = "fileDrop") {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "File Drop",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Stream encrypted 64 KiB chunks to all devices or a specific peer.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(icon = Icons.Filled.UploadFile, tint = Continuity.Green, size = 40.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(text = "File Drop", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Stream encrypted 64 KiB chunks to all devices or a specific peer.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Continuity.TextSecondary,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
                         modifier = Modifier
@@ -258,26 +387,33 @@ fun MeshTab(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        FilterChip(
+                        ContinuityChip(
                             selected = selectedTargetId == null,
                             onClick = { selectedTargetId = null },
-                            label = { Text("All Devices") },
+                            label = "All Devices",
                         )
                         peers.forEach { peer ->
-                            FilterChip(
+                            ContinuityChip(
                                 selected = selectedTargetId == peer.deviceId,
                                 onClick = { selectedTargetId = peer.deviceId },
-                                label = { Text(peer.deviceName) },
+                                label = peer.deviceName,
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                    FilledTonalButton(
+                    Button(
                         onClick = { onPickFileToSend(selectedTargetId) },
                         enabled = connectionState is ConnectionState.Connected,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Continuity.Blue,
+                            contentColor = Color.White,
+                            disabledContainerColor = Continuity.GlassFill,
+                            disabledContentColor = Continuity.TextTertiary,
+                        ),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.UploadFile,
@@ -289,144 +425,159 @@ fun MeshTab(
                     }
 
                     if (transfers.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         transfers.values.reversed().forEach { transfer ->
                             TransferProgressRow(transfer)
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                         }
                     }
                 }
-            }
-        }
-
-        // Connected Peers Header
-        item {
-            Text(
-                text = "Connected Devices (${peers.size})",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-
-        if (peers.isEmpty()) {
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "No peers online yet. Start Bifrost on your Windows or Linux desktop and connect.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-            }
-        } else {
-            items(peers, key = { it.deviceId }) { peer ->
-                PeerCard(peer)
             }
         }
 
         // Activity Log
         if (logs.isNotEmpty()) {
-            item {
-                Text(
-                    text = "Recent Activity",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+            item(key = "logHeader") { SectionHeader("Recent Activity") }
+            item(key = "log") {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         logs.takeLast(8).reversed().forEach { entry ->
-                            Text(
-                                text = "[${entry.timestamp}] ${entry.message}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row {
+                                Text(
+                                    text = entry.timestamp,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = Continuity.TextTertiary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = entry.message,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = Continuity.TextSecondary,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "bottomSpacer") { Spacer(modifier = Modifier.height(8.dp)) }
     }
 }
 
 @Composable
-private fun PeerCard(peer: PeerInfo) {
-    val platformIcon = when (peer.platform.lowercase()) {
-        "windows" -> Icons.Filled.Computer
-        "linux" -> Icons.Filled.Laptop
-        else -> Icons.Filled.PhoneAndroid
+private fun ContinuityChip(selected: Boolean, onClick: () -> Unit, label: String) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label) },
+        shape = RoundedCornerShape(50),
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = Continuity.GlassFill,
+            labelColor = Continuity.TextSecondary,
+            selectedContainerColor = Continuity.Blue.copy(alpha = 0.22f),
+            selectedLabelColor = Color.White,
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = Continuity.Hairline,
+            selectedBorderColor = Continuity.Blue.copy(alpha = 0.5f),
+            borderWidth = 1.dp,
+            selectedBorderWidth = 1.dp,
+        ),
+    )
+}
+
+@Composable
+private fun PeerCard(peer: PeerInfo, modifier: Modifier = Modifier) {
+    val (platformIcon, platformTint) = when (peer.platform.lowercase()) {
+        "windows" -> Icons.Filled.Computer to Continuity.Blue
+        "linux" -> Icons.Filled.Laptop to Continuity.Amber
+        else -> Icons.Filled.PhoneAndroid to Continuity.Green
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = platformIcon,
-                contentDescription = peer.platform,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp),
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = peer.deviceName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                val transportBadge = peer.transportKind?.wireName?.uppercase()
-                val rttBadge = peer.rttMs?.let { "${it}ms" }
-                val metaParts = buildList {
-                    add(peer.platform)
-                    if (transportBadge != null) add(transportBadge)
-                    if (rttBadge != null) add(rttBadge)
-                    add(peer.clipboardMode.ifBlank { "ready" })
-                    if (peer.syncPaused) add("Paused")
-                }
-                Text(
-                    text = metaParts.joinToString(" • "),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (peer.batteryPercent != null) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+    GlassCard(modifier = modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    IconTile(
+                        icon = platformIcon,
+                        tint = platformTint,
+                        size = 46.dp,
+                        contentDescription = peer.platform,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 3.dp, y = 3.dp)
+                            .size(15.dp)
+                            .background(Continuity.Base, CircleShape),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = if (peer.isCharging == true) {
-                                Icons.Filled.BatteryChargingFull
-                            } else {
-                                Icons.Filled.BatteryStd
-                            },
-                            contentDescription = "Battery",
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "${peer.batteryPercent}%",
-                            style = MaterialTheme.typography.labelMedium,
+                        Box(
+                            Modifier
+                                .size(9.dp)
+                                .background(
+                                    if (peer.syncPaused) Continuity.Amber else Continuity.Green,
+                                    CircleShape,
+                                ),
                         )
                     }
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = peer.deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = peer.platform.replaceFirstChar { it.uppercase() },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Continuity.TextTertiary,
+                    )
+                }
+                peer.batteryPercent?.let { pct ->
+                    BatteryGlyph(percent = pct, charging = peer.isCharging == true)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val transport = peer.transportKind?.wireName?.lowercase()
+                if (transport != null) {
+                    GlassPill(
+                        text = transport.uppercase(),
+                        tint = when (transport) {
+                            "lan" -> Continuity.Green
+                            "tailscale" -> Continuity.Violet
+                            "wan" -> Continuity.Amber
+                            else -> Continuity.TextSecondary
+                        },
+                    )
+                }
+                peer.rttMs?.let { GlassPill(text = "${it}ms", tint = Continuity.TextSecondary, filled = false) }
+                GlassPill(
+                    text = peer.clipboardMode.ifBlank { "ready" },
+                    tint = Continuity.Teal,
+                    filled = false,
+                )
+                if (peer.syncPaused) {
+                    GlassPill(text = "Paused", tint = Continuity.Amber)
                 }
             }
         }
@@ -434,15 +585,81 @@ private fun PeerCard(peer: PeerInfo) {
 }
 
 @Composable
+private fun BatteryGlyph(percent: Int, charging: Boolean) {
+    val clamped = percent.coerceIn(0, 100)
+    val fraction by animateFloatAsState(clamped / 100f, tween(700), label = "battery")
+    val fill = when {
+        charging -> Continuity.Green
+        clamped <= 20 -> Continuity.Red
+        else -> Color.White.copy(alpha = 0.85f)
+    }
+    Row(
+        modifier = Modifier
+            .background(Color.Black.copy(alpha = 0.22f), RoundedCornerShape(50))
+            .border(1.dp, Continuity.Hairline, RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (charging) {
+            Icon(
+                Icons.Filled.Bolt,
+                contentDescription = "Charging",
+                tint = Continuity.Green,
+                modifier = Modifier.size(12.dp),
+            )
+            Spacer(Modifier.width(2.dp))
+        }
+        Text(
+            text = "$clamped%",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = Continuity.TextPrimary,
+        )
+        Spacer(Modifier.width(6.dp))
+        // Battery body
+        Box(
+            modifier = Modifier
+                .width(22.dp)
+                .height(11.dp)
+                .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(3.5.dp))
+                .padding(2.dp),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fraction)
+                    .background(fill, RoundedCornerShape(1.5.dp)),
+            )
+        }
+        Box(
+            Modifier
+                .padding(start = 1.dp)
+                .width(1.5.dp)
+                .height(4.dp)
+                .background(Color.White.copy(alpha = 0.4f), RoundedCornerShape(1.dp)),
+        )
+    }
+}
+
+@Composable
 private fun TransferProgressRow(transfer: TransferProgressState) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    val progress by animateFloatAsState(transfer.progressFraction, tween(300), label = "transfer")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.2f), RoundedCornerShape(14.dp))
+            .border(1.dp, Continuity.Hairline, RoundedCornerShape(14.dp))
+            .padding(12.dp),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "${if (transfer.direction == "sending") "↑" else "↓"} ${transfer.fileName}",
                 style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -454,18 +671,25 @@ private fun TransferProgressRow(transfer: TransferProgressState) {
                     transfer.completed -> "Done"
                     else -> "${(transfer.progressFraction * 100).toInt()}%"
                 },
-                style = MaterialTheme.typography.labelSmall,
-                color = if (transfer.error != null) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.primary
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = when {
+                    transfer.error != null -> Continuity.Red
+                    transfer.completed -> Continuity.Green
+                    else -> Continuity.Blue
                 },
             )
         }
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(8.dp))
         LinearProgressIndicator(
-            progress = { transfer.progressFraction },
-            modifier = Modifier.fillMaxWidth(),
+            progress = { progress },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp),
+            color = if (transfer.error != null) Continuity.Red else Continuity.Blue,
+            trackColor = Continuity.GlassFillStrong,
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
         )
     }
 }

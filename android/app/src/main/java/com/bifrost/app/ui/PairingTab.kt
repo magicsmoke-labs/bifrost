@@ -1,6 +1,9 @@
 package com.bifrost.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,17 +15,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,16 +47,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bifrost.app.crypto.BifrostCrypto
 import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
+import com.bifrost.app.ui.theme.Continuity
+import com.bifrost.app.ui.theme.GlassCard
+import com.bifrost.app.ui.theme.GlassPill
+import com.bifrost.app.ui.theme.IconTile
+import com.bifrost.app.ui.theme.SectionHeader
+import com.bifrost.app.ui.theme.continuityTextFieldColors
 import kotlinx.coroutines.launch
 
 @Composable
@@ -98,87 +112,169 @@ fun PairingTab() {
         )
     }
 
+    val fieldColors = continuityTextFieldColors()
+    val fieldShape = RoundedCornerShape(14.dp)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Button(
-            onClick = { showQrScanner = true },
+        // Quick QR Pairing Hero Card
+        GlassCard(
             modifier = Modifier.fillMaxWidth(),
+            borderColor = Continuity.Blue.copy(alpha = 0.28f),
         ) {
-            Icon(
-                imageVector = Icons.Filled.QrCodeScanner,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Scan Desktop QR")
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.QrCodeScanner,
+                        tint = Continuity.Blue,
+                        size = 44.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Instant QR Pairing",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "Scan the QR code in Bifrost Desktop → Settings & QR to import endpoints and PSK.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Button(
+                    onClick = { showQrScanner = true },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Continuity.Blue,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.QrCodeScanner,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Scan Desktop QR")
+                }
+            }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Device Identity")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Device Identity",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "ID: ${settings.deviceId.ifBlank { "initializing..." }}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.Fingerprint,
+                        tint = Continuity.Teal,
+                        size = 38.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Device Identity",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "ID: ${settings.deviceId.ifBlank { "initializing..." }}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = Continuity.TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
                 OutlinedTextField(
                     value = deviceName,
                     onValueChange = { deviceName = it },
                     label = { Text("Device Name") },
                     singleLine = true,
+                    shape = fieldShape,
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Desktop Hub Endpoints")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Desktop Hub Endpoints (LAN & Tailscale)",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Explicit WebSocket URLs (zero mDNS spam). Bifrost fails over across LAN and Tailscale automatically.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-
-                endpoints.forEachIndexed { idx, ep ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.Hub,
+                        tint = Continuity.Green,
+                        size = 38.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = ep,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.weight(1f),
+                            text = "LAN & Tailscale Endpoints",
+                            style = MaterialTheme.typography.titleMedium,
                         )
-                        IconButton(onClick = { endpoints.removeAt(idx) }) {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = "Remove endpoint",
-                            )
+                        Text(
+                            text = "Explicit WebSocket URLs (zero mDNS spam). Bifrost fails over automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (endpoints.isEmpty()) {
+                    Text(
+                        text = "No endpoints configured yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Continuity.TextTertiary,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        endpoints.forEachIndexed { idx, ep ->
+                            val (tag, tagTint) = classifyEndpointBadge(ep)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                                    .border(1.dp, Continuity.Hairline, RoundedCornerShape(12.dp))
+                                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                GlassPill(text = tag, tint = tagTint)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = ep,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = Continuity.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = { endpoints.removeAt(idx) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Delete,
+                                        contentDescription = "Remove endpoint",
+                                        tint = Continuity.Red.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -189,6 +285,8 @@ fun PairingTab() {
                         onValueChange = { newEndpoint = it },
                         label = { Text("ws://ip:${BifrostConstants.DEFAULT_PORT}${BifrostConstants.WS_PATH}") },
                         singleLine = true,
+                        shape = fieldShape,
+                        colors = fieldColors,
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -208,33 +306,53 @@ fun PairingTab() {
                                 ).show()
                             }
                         },
+                        modifier = Modifier
+                            .size(46.dp)
+                            .background(Continuity.Blue.copy(alpha = 0.18f), CircleShape)
+                            .border(1.dp, Continuity.Blue.copy(alpha = 0.4f), CircleShape),
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = "Add endpoint")
+                        Icon(
+                            Icons.Filled.Add,
+                            contentDescription = "Add endpoint",
+                            tint = Continuity.Blue,
+                        )
                     }
                 }
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Shared Pairing Key")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Shared Pairing Key (PSK)",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Must match the pairing_key configured on your Windows and Linux Bifrost daemons.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.Key,
+                        tint = Continuity.Violet,
+                        size = 38.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Shared Pairing Key (PSK)",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "Must match pairing_key on your Windows and Linux Bifrost daemons.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
 
                 OutlinedTextField(
                     value = pairingKey,
                     onValueChange = { pairingKey = it },
                     label = { Text("Pairing Key") },
                     singleLine = true,
+                    shape = fieldShape,
+                    colors = fieldColors,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     visualTransformation = if (showKey) {
                         VisualTransformation.None
                     } else {
@@ -251,7 +369,7 @@ fun PairingTab() {
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 OutlinedButton(
                     onClick = {
@@ -259,17 +377,22 @@ fun PairingTab() {
                         showKey = true
                     },
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Continuity.HairlineStrong),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Key,
                         contentDescription = null,
+                        tint = Continuity.Violet,
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Generate 64-Hex Key")
+                    Text("Generate 64-Hex Key", color = Continuity.TextPrimary)
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(2.dp))
 
         Button(
             onClick = {
@@ -296,7 +419,12 @@ fun PairingTab() {
                     }
                 }
             },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(50),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Continuity.Blue,
+                contentColor = Color.White,
+            ),
         ) {
             Icon(
                 imageVector = Icons.Filled.Save,
@@ -307,6 +435,16 @@ fun PairingTab() {
             Text("Save & Reconnect")
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+private fun classifyEndpointBadge(url: String): Pair<String, Color> {
+    val host = url.substringAfter("://", url).substringBefore("/").substringBefore(":")
+    return when {
+        host.startsWith("100.") || host.endsWith(".ts.net") -> "TS" to Continuity.Violet
+        host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.") ||
+            host == "localhost" || host == "127.0.0.1" -> "LAN" to Continuity.Green
+        else -> "WAN" to Continuity.Amber
     }
 }

@@ -9,6 +9,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,15 +23,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Surface
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +48,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -44,6 +59,12 @@ import com.bifrost.app.media.BifrostInputAccessibilityService
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ClipboardModePreference
+import com.bifrost.app.ui.theme.Continuity
+import com.bifrost.app.ui.theme.GlassCard
+import com.bifrost.app.ui.theme.GlassPill
+import com.bifrost.app.ui.theme.IconTile
+import com.bifrost.app.ui.theme.SectionHeader
+import com.bifrost.app.ui.theme.continuitySwitchColors
 import kotlinx.coroutines.launch
 
 @SuppressLint("BatteryLife")
@@ -64,38 +85,60 @@ fun SetupTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Privilege & Mode Status Card
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Clipboard Engine")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Android 14/15+ Clipboard Engine",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.ContentPaste,
+                        tint = Continuity.Teal,
+                        size = 40.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Android 14/15+ Clipboard Engine",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "Privilege probe & background capture backend",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
 
                 StatusBadgeRow(
                     label = "Active Mode",
                     value = clipStatus.activeMode,
                     positive = clipStatus.activeMode != "standard_fallback",
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(
+                    color = Continuity.Hairline,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
                 StatusBadgeRow(
                     label = "Root (su) Access",
                     value = if (clipStatus.rootAvailable) "Detected" else "Not Detected",
                     positive = clipStatus.rootAvailable,
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(
+                    color = Continuity.Hairline,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
                 StatusBadgeRow(
                     label = "LSPosed Hook",
                     value = if (clipStatus.lsposedActive) "Active" else "Inactive",
                     positive = clipStatus.lsposedActive,
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 OutlinedButton(
                     onClick = {
@@ -103,78 +146,115 @@ fun SetupTab(
                         BifrostForegroundService.reloadClipboardMode(context)
                     },
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Continuity.HairlineStrong),
                 ) {
-                    Text("Re-check Root & LSPosed Status")
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        tint = Continuity.Teal,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Re-check Root & LSPosed Status", color = Continuity.TextPrimary)
                 }
             }
         }
 
         // Clipboard Mode Preference Selector
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Sync Mode & Media")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Clipboard Sync Mode",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Desktop -> Android clipboard always works instantly in the background. Choose how Android -> Desktop capture runs:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-
-                ClipboardModePreference.entries.forEach { pref ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                scope.launch {
-                                    BifrostRepository.saveClipboardModePreference(context, pref)
-                                    BifrostForegroundService.reloadClipboardMode(context)
-                                }
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(
-                            selected = settings.clipboardModePref == pref,
-                            onClick = {
-                                scope.launch {
-                                    BifrostRepository.saveClipboardModePreference(context, pref)
-                                    BifrostForegroundService.reloadClipboardMode(context)
-                                }
-                            },
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.Tune,
+                        tint = Continuity.Blue,
+                        size = 40.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Clipboard Sync Mode",
+                            style = MaterialTheme.typography.titleMedium,
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = pref.label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
+                        Text(
+                            text = "Desktop → Android always works in the background. Choose Android → Desktop capture:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ClipboardModePreference.entries.forEach { pref ->
+                        val selected = settings.clipboardModePref == pref
+                        val rowBg by animateColorAsState(
+                            if (selected) Continuity.Blue.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.18f),
+                            tween(220),
+                            label = "modeBg",
+                        )
+                        val rowBorder by animateColorAsState(
+                            if (selected) Continuity.Blue.copy(alpha = 0.42f) else Continuity.Hairline,
+                            tween(220),
+                            label = "modeBorder",
+                        )
+                        val onSelect = {
+                            scope.launch {
+                                BifrostRepository.saveClipboardModePreference(context, pref)
+                                BifrostForegroundService.reloadClipboardMode(context)
+                            }
+                            Unit
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(rowBg, RoundedCornerShape(14.dp))
+                                .border(1.dp, rowBorder, RoundedCornerShape(14.dp))
+                                .clickable(onClick = onSelect)
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = onSelect,
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = Continuity.Blue,
+                                    unselectedColor = Continuity.TextTertiary,
+                                ),
                             )
-                            Text(
-                                text = when (pref) {
-                                    ClipboardModePreference.AUTO ->
-                                        "Uses LSPosed if active, else root app_process Binder daemon, else focus/Tile/Share fallback."
-                                    ClipboardModePreference.PRIVILEGED_ROOT ->
-                                        "Event-driven root Binder listener via su + app_process (0% idle CPU)."
-                                    ClipboardModePreference.STANDARD_FALLBACK ->
-                                        "Zero root: pushes on app focus, Quick Settings Tile, Share Sheet, or notification tap."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column {
+                                Text(
+                                    text = pref.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Continuity.TextPrimary,
+                                )
+                                Text(
+                                    text = when (pref) {
+                                        ClipboardModePreference.AUTO ->
+                                            "Uses LSPosed if active, else root app_process Binder daemon, else focus/Tile/Share fallback."
+                                        ClipboardModePreference.PRIVILEGED_ROOT ->
+                                            "Event-driven root Binder listener via su + app_process (0% idle CPU)."
+                                        ClipboardModePreference.STANDARD_FALLBACK ->
+                                            "Zero root: pushes on app focus, Quick Settings Tile, Share Sheet, or notification tap."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Continuity.TextSecondary,
+                                )
+                            }
                         }
                     }
                 }
-                HorizontalDivider()
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = Continuity.Hairline)
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -182,15 +262,15 @@ fun SetupTab(
                         Text(
                             text = "HyperOS / Screenshot Auto-Sync",
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             text = "Automatically push new Screenshots/ images to paired desktops (up to 16 MiB).",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Continuity.TextSecondary,
                         )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Switch(
                         checked = settings.screenshotAutoSync,
                         onCheckedChange = { enabled ->
@@ -199,22 +279,40 @@ fun SetupTab(
                                 BifrostForegroundService.reloadScreenshotObserver(context)
                             }
                         },
+                        colors = continuitySwitchColors(Continuity.Green),
                     )
                 }
             }
         }
 
         // Permissions & System Integration Card
-        Card(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("Permissions & Background")
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = "Permissions & Battery Setup",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(
+                        icon = Icons.Filled.Security,
+                        tint = Continuity.Green,
+                        size = 40.dp,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Permissions & Battery Setup",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "Keep HyperConnect sockets and mirroring active",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Continuity.TextSecondary,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = Continuity.Hairline)
 
                 PermissionActionRow(
                     title = "Notification Mirroring",
@@ -229,7 +327,7 @@ fun SetupTab(
                     },
                 )
 
-                HorizontalDivider()
+                HorizontalDivider(color = Continuity.Hairline)
 
                 PermissionActionRow(
                     title = "Unrestricted Background Sync",
@@ -250,7 +348,7 @@ fun SetupTab(
                     },
                 )
 
-                HorizontalDivider()
+                HorizontalDivider(color = Continuity.Hairline)
 
                 PermissionActionRow(
                     title = "Notification Permission (Android 13+)",
@@ -260,7 +358,7 @@ fun SetupTab(
                     onClick = onRequestNotificationPermission,
                 )
 
-                HorizontalDivider()
+                HorizontalDivider(color = Continuity.Hairline)
 
                 PermissionActionRow(
                     title = "Remote Input Accessibility Service",
@@ -277,7 +375,7 @@ fun SetupTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
     }
 }
 
@@ -288,21 +386,16 @@ private fun StatusBadgeRow(label: String, value: String, positive: Boolean) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text = label, style = MaterialTheme.typography.bodyMedium)
-        Surface(
-            shape = MaterialTheme.shapes.small,
-            color = if (positive) {
-                MaterialTheme.colorScheme.tertiaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
-            },
-        ) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            )
-        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Continuity.TextPrimary,
+        )
+        GlassPill(
+            text = value,
+            tint = if (positive) Continuity.Green else Continuity.TextSecondary,
+            filled = positive,
+        )
     }
 }
 
@@ -323,35 +416,37 @@ private fun PermissionActionRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
+                color = Continuity.TextPrimary,
+                modifier = Modifier.weight(1f),
             )
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = if (granted) {
-                    MaterialTheme.colorScheme.tertiaryContainer
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer
-                },
-            ) {
-                Text(
-                    text = if (granted) "Granted" else "Setup Needed",
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                )
-            }
+            Spacer(Modifier.width(8.dp))
+            GlassPill(
+                text = if (granted) "Granted" else "Setup Needed",
+                tint = if (granted) Continuity.Green else Continuity.Amber,
+                icon = if (granted) Icons.Filled.Check else null,
+            )
         }
-        Spacer(modifier = Modifier.height(2.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = subtitle,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = Continuity.TextSecondary,
         )
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(
             onClick = onClick,
             modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(
+                1.dp,
+                if (granted) Continuity.Hairline else Continuity.Blue.copy(alpha = 0.45f),
+            ),
         ) {
-            Text(actionLabel)
+            Text(
+                text = actionLabel,
+                color = if (granted) Continuity.TextSecondary else Continuity.Blue,
+            )
         }
     }
 }
