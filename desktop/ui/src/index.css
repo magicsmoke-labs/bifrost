@@ -1,0 +1,76 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+    background-color: #0b0e14;
+    background-image:
+      radial-gradient(640px circle at 14% 0%, rgba(59, 130, 246, 0.08), transparent 60%),
+      radial-gradient(520px circle at 92% 6%, rgba(34, 197, 94, 0.05), transparent 55%);
+    color: #f8fafc;
+    user-select: none;
+  }
+
+  input, textarea, pre, code {
+    user-select: text;
+  }
+}
+
+@layer components {
+  .glass-card {
+    @apply rounded-2xl border border-white/[0.08] bg-obsidian-850/90 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)] transition-colors duration-150;
+  }
+
+  .glass-card-hover {
+    @apply glass-card hover:border-white/[0.15];
+  }
+
+  .btn-primary {
+    @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors duration-150 hover:bg-blue-500 active:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-obsidian-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors duration-150 hover:border-white/[0.18] hover:bg-obsidian-750 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-danger {
+    @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-200 transition-colors duration-150 hover:bg-red-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .input-field {
+    @apply w-full rounded-xl border border-white/[0.1] bg-obsidian-950/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-400 transition-colors duration-150 focus:border-blue-500/60 focus:outline-none focus:ring-2 focus:ring-blue-500/30;
+  }
+}
+
+/* Thin subtle scrollbars for dark obsidian surfaces */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
