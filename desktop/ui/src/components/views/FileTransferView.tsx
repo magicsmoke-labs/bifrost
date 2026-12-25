@@ -46,8 +46,8 @@ export function FileTransferView({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-50">File Transfer</h1>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <h1 className="view-title">File Transfer</h1>
+          <p className="view-subtitle">
             Streamed 64 KiB chunked file drops with end-to-end AES-256-GCM &amp; SHA-256 verification.
           </p>
         </div>
@@ -61,14 +61,14 @@ export function FileTransferView({
       <div className="glass-card border-dashed border-blue-400/30 p-5">
         <div className="flex flex-col items-center justify-between gap-4 sm:flex-row">
           <div className="flex items-center gap-3.5">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-blue-400/25 bg-blue-500/15">
-              <UploadCloud className="h-5 w-5 text-blue-400" aria-hidden="true" />
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center icon-tile">
+              <UploadCloud className="h-5 w-5 text-continuity-blue" aria-hidden="true" />
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
                 Drag &amp; drop files anywhere in this window
               </h2>
-              <p className="mt-0.5 text-xs text-slate-400">
+              <p className="view-subtitle">
                 Or choose a target peer and select files from disk.
               </p>
             </div>
@@ -105,7 +105,7 @@ export function FileTransferView({
 
       {/* Active Transfers */}
       <section className="space-y-2.5">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+        <h2 className="section-label">
           Active Transfers ({activeTransfers.length})
         </h2>
         {activeTransfers.length === 0 ? (
@@ -121,7 +121,7 @@ export function FileTransferView({
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2 min-w-0">
                     {tr.direction === "outgoing" ? (
-                      <ArrowUpRight className="h-4 w-4 shrink-0 text-blue-400" aria-hidden="true" />
+                      <ArrowUpRight className="h-4 w-4 shrink-0 text-continuity-blue" aria-hidden="true" />
                     ) : (
                       <ArrowDownLeft
                         className="h-4 w-4 shrink-0 text-emerald-400"
@@ -148,9 +148,9 @@ export function FileTransferView({
                   </div>
                 </div>
 
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-black/30 shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-blue-500 to-emerald-400 transition-all duration-150"
+                    className="h-full rounded-full bg-gradient-to-r from-continuity-blue to-continuity-teal shadow-[0_0_12px_rgba(10,132,255,0.5)] transition-[width] duration-300 ease-apple"
                     style={{ width: `${pct}%` }}
                   />
                 </div>
@@ -168,7 +168,7 @@ export function FileTransferView({
 
       {/* Transfer History */}
       <section className="space-y-2.5">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+        <h2 className="section-label">
           Transfer History ({history.length})
         </h2>
         {history.length === 0 ? (
@@ -187,7 +187,7 @@ export function FileTransferView({
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   {tr.direction === "outgoing" ? (
-                    <ArrowUpRight className="h-4 w-4 shrink-0 text-blue-400" aria-hidden="true" />
+                    <ArrowUpRight className="h-4 w-4 shrink-0 text-continuity-blue" aria-hidden="true" />
                   ) : (
                     <ArrowDownLeft
                       className="h-4 w-4 shrink-0 text-emerald-400"

@@ -77,10 +77,10 @@ export function SettingsQrView({
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-slate-50">
+        <h1 className="view-title">
           Settings &amp; QR Pairing
         </h1>
-        <p className="mt-0.5 text-xs text-slate-400">
+        <p className="view-subtitle">
           Scan from Bifrost Android to pair instantly over LAN &amp; Tailscale, or tune desktop daemon
           preferences.
         </p>
@@ -89,7 +89,7 @@ export function SettingsQrView({
       {/* QR Pairing Card */}
       <section className="glass-card p-5">
         <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
-          <div className="flex h-48 w-48 shrink-0 items-center justify-center rounded-2xl bg-white p-3 shadow-lg">
+          <div className="flex h-48 w-48 shrink-0 items-center justify-center rounded-[22px] bg-white p-3 shadow-[0_0_0_6px_rgba(255,255,255,0.04),0_20px_50px_-12px_rgba(10,132,255,0.45)]">
             {pairing.qr_svg ? (
               <div
                 aria-label="Bifrost QR pairing code"
@@ -106,7 +106,7 @@ export function SettingsQrView({
               <h2 className="text-base font-semibold text-slate-100">
                 Scan with Bifrost Android
               </h2>
-              <p className="mt-0.5 text-xs text-slate-400">
+              <p className="view-subtitle">
                 Encodes your auto-detected LAN &amp; Tailscale WebSocket endpoints and 256-bit
                 Pre-Shared Key.
               </p>
@@ -284,7 +284,7 @@ export function SettingsQrView({
         </label>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/[0.07] bg-obsidian-950/60 px-3 py-2.5 text-xs text-slate-200">
+          <label className="flex cursor-pointer items-center gap-2.5 glass-inset rounded-xl px-3 py-2.5 text-xs text-slate-200">
             <input
               type="checkbox"
               checked={draft.autostart}
@@ -293,7 +293,7 @@ export function SettingsQrView({
             />
             Start on login (minimized)
           </label>
-          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/[0.07] bg-obsidian-950/60 px-3 py-2.5 text-xs text-slate-200">
+          <label className="flex cursor-pointer items-center gap-2.5 glass-inset rounded-xl px-3 py-2.5 text-xs text-slate-200">
             <input
               type="checkbox"
               checked={draft.enable_notifications}
@@ -304,7 +304,7 @@ export function SettingsQrView({
             />
             Native desktop toasts
           </label>
-          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/[0.07] bg-obsidian-950/60 px-3 py-2.5 text-xs text-slate-200">
+          <label className="flex cursor-pointer items-center gap-2.5 glass-inset rounded-xl px-3 py-2.5 text-xs text-slate-200">
             <input
               type="checkbox"
               checked={draft.enable_tray}

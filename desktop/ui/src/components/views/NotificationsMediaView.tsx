@@ -81,17 +81,17 @@ export function NotificationsMediaView({
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-slate-50">
+        <h1 className="view-title">
           Notifications, Calls &amp; Media
         </h1>
-        <p className="mt-0.5 text-xs text-slate-400">
+        <p className="view-subtitle">
           Mirrored Android alerts with inline quick-reply, live call actions, and cross-device media.
         </p>
       </div>
 
       {/* Active / Incoming Call Alert */}
       {activeCall && (
-        <div className="rounded-2xl border border-red-500/40 bg-gradient-to-r from-red-950/75 via-rose-950/60 to-obsidian-850 p-4 shadow-lg">
+        <div className="rounded-2xl border border-red-500/40 bg-gradient-to-r from-continuity-red/[0.22] via-continuity-red/[0.1] to-white/[0.03] backdrop-blur-xl animate-slide-down p-4 shadow-lg">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-500/20 text-red-300">
@@ -248,7 +248,7 @@ export function NotificationsMediaView({
       {/* Mirrored Notifications */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h2 className="section-label">
             Mirrored Notifications ({notifications.length})
           </h2>
           <div className="flex items-center gap-2">
@@ -280,8 +280,8 @@ export function NotificationsMediaView({
 
         {filteredNotifs.length === 0 ? (
           <div className="glass-card flex flex-col items-center justify-center px-6 py-12 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-blue-400/25 bg-blue-500/15">
-              <Bell className="h-5 w-5 text-blue-400" aria-hidden="true" />
+            <div className="flex h-11 w-11 items-center justify-center icon-tile">
+              <Bell className="h-5 w-5 text-continuity-blue" aria-hidden="true" />
             </div>
             <h3 className="mt-3 text-sm font-semibold text-slate-100">No mirrored notifications</h3>
             <p className="mt-1 text-xs text-slate-400">

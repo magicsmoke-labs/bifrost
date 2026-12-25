@@ -200,21 +200,21 @@ export function StreamView({
       {/* Header + Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-50">
+          <h1 className="view-title">
             Screen Mirror &amp; Remote Camera
           </h1>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="view-subtitle">
             Low-latency Home Screen+ viewer with remote touch injection and CameraX preview.
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl border border-white/[0.08] bg-obsidian-900 p-1">
+        <div className="segmented">
           <button
             type="button"
             onClick={() => onModeChange("screen")}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-3 py-1.5 text-xs font-medium transition-all duration-200 ease-apple ${
               mode === "screen"
-                ? "bg-blue-500/20 text-blue-300"
+                ? "segmented-active"
                 : "text-slate-400 hover:text-slate-100"
             }`}
           >
@@ -224,9 +224,9 @@ export function StreamView({
           <button
             type="button"
             onClick={() => onModeChange("camera")}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-3 py-1.5 text-xs font-medium transition-all duration-200 ease-apple ${
               mode === "camera"
-                ? "bg-purple-500/20 text-purple-300"
+                ? "segmented-active"
                 : "text-slate-400 hover:text-slate-100"
             }`}
           >
@@ -410,7 +410,7 @@ export function StreamView({
       <div className="glass-card relative flex min-h-[280px] flex-1 items-center justify-center overflow-hidden bg-obsidian-950/90 p-3">
         {(isScreenActive || isCameraActive) && frameStats && (
           <div className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-2.5 py-1 font-mono text-[10.5px] text-slate-200 backdrop-blur-sm">
-            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            <span className="h-2 w-2 rounded-full bg-continuity-green shadow-glow-green" />
             <span>LIVE</span>
             <span className="text-slate-400">
               {frameStats.w}×{frameStats.h} · #{frameStats.seq}

@@ -64,7 +64,7 @@ function ClipboardThumbnail({
     <button
       type="button"
       onClick={() => onZoom(url)}
-      className="group relative inline-block cursor-pointer overflow-hidden rounded-xl border border-white/[0.08] bg-obsidian-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+      className="group relative inline-block cursor-pointer overflow-hidden rounded-xl border border-white/[0.08] bg-obsidian-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-continuity-blue/70"
       aria-label="Preview clipboard image full size"
     >
       <img
@@ -124,8 +124,8 @@ export function ClipboardView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-50">Clipboard Hub</h1>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <h1 className="view-title">Clipboard Hub</h1>
+          <p className="view-subtitle">
             Live bidirectional UTF-8 text &amp; PNG image history (up to 50 entries).
           </p>
         </div>
@@ -192,7 +192,7 @@ export function ClipboardView({
 
       {/* Filter & search bar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="inline-flex rounded-xl border border-white/[0.08] bg-obsidian-900 p-1">
+        <div className="segmented">
           {(
             [
               ["all", "All"],
@@ -204,9 +204,9 @@ export function ClipboardView({
               key={id}
               type="button"
               onClick={() => setFilter(id)}
-              className={`cursor-pointer rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
+              className={`cursor-pointer rounded-[9px] px-3 py-1 text-xs font-medium transition-all duration-200 ease-apple ${
                 filter === id
-                  ? "bg-blue-500/20 text-blue-300"
+                  ? "segmented-active"
                   : "text-slate-400 hover:text-slate-100"
               }`}
             >
@@ -234,8 +234,8 @@ export function ClipboardView({
       {/* History list */}
       {filtered.length === 0 ? (
         <div className="glass-card flex flex-col items-center justify-center px-6 py-12 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-blue-400/25 bg-blue-500/15">
-            <ClipboardList className="h-5 w-5 text-blue-400" aria-hidden="true" />
+          <div className="flex h-11 w-11 items-center justify-center icon-tile">
+            <ClipboardList className="h-5 w-5 text-continuity-blue" aria-hidden="true" />
           </div>
           <h2 className="mt-3.5 text-sm font-semibold text-slate-100">
             {history.length === 0 ? "Clipboard history is empty" : "No matching clipboard entries"}
@@ -326,7 +326,7 @@ export function ClipboardView({
           onClick={() => setZoomUrl(null)}
         >
           <div
-            className="relative max-h-[88vh] max-w-[88vw] rounded-2xl border border-white/15 bg-obsidian-900 p-3 shadow-2xl"
+            className="relative max-h-[88vh] max-w-[88vw] glass-popover animate-scale-in p-3"
             onClick={(e) => e.stopPropagation()}
           >
             <button
