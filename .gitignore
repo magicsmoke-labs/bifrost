@@ -16,3 +16,6 @@
 Thumbs.db
 
 .agents/
+/desktop/ui/node_modules/
+/desktop/ui/dist/
+/desktop/gen/
