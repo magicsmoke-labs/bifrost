@@ -48,6 +48,20 @@ vi.mock("../lib/tauri", async (importOriginal) => {
           received_at_ms: Date.now(),
         },
       ],
+      active_transfers: [
+        {
+          transfer_id: "tx-1",
+          file_name: "video.mp4",
+          direction: "outgoing",
+          peer_name: "Pixel 9 Pro",
+          transferred_bytes: 25 * 1024 * 1024,
+          total_bytes: 50 * 1024 * 1024,
+          speed_mbps: 18.4,
+          state: "in_progress",
+          error: null,
+          final_path: null,
+        },
+      ],
     }),
     toggleSyncPause: vi.fn().mockResolvedValue(undefined),
     recopyClipboardItem: vi.fn().mockResolvedValue(undefined),
@@ -112,5 +126,16 @@ describe("Bifrost Desktop UI", () => {
     await waitFor(() => {
       expect(api.replyNotification).toHaveBeenCalledWith("android-1", "n1", "On my way!");
     });
+  });
+
+  it("renders live transfer progress bar and speed globally and in File Transfer view", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Sending video\.mp4/i)).toBeInTheDocument());
+    expect(screen.getByText("18.4 MB/s")).toBeInTheDocument();
+    expect(screen.getByText("50%")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /File Transfer/i }));
+    expect(screen.getByText("video.mp4")).toBeInTheDocument();
+    expect(screen.getByText("18.4 MB/s")).toBeInTheDocument();
   });
 });

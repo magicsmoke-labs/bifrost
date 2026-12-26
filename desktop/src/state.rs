@@ -57,6 +57,8 @@ pub struct TransferRecord {
     pub total_bytes: u64,
     pub speed_mbps: f64,
     pub started_at: Instant,
+    pub last_speed_sample_at: Instant,
+    pub last_speed_sample_bytes: u64,
     pub state: TransferState,
     pub final_path: Option<PathBuf>,
 }
@@ -323,30 +325,97 @@ impl AppSharedState {
         received_bytes: u64,
         total_bytes: u64,
     ) {
+        self.upsert_transfer_progress(
+            transfer_id,
+            file_name,
+            TransferDirection::Incoming,
+            "Peer".to_string(),
+            received_bytes,
+            total_bytes,
+            None,
+        );
+    }
+
+    pub fn upsert_outgoing_progress(
+        &mut self,
+        transfer_id: String,
+        file_name: String,
+        peer_name: String,
+        sent_bytes: u64,
+        total_bytes: u64,
+        final_path: Option<PathBuf>,
+    ) {
+        self.upsert_transfer_progress(
+            transfer_id,
+            file_name,
+            TransferDirection::Outgoing,
+            peer_name,
+            sent_bytes,
+            total_bytes,
+            final_path,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_transfer_progress(
+        &mut self,
+        transfer_id: String,
+        file_name: String,
+        direction: TransferDirection,
+        peer_name: String,
+        transferred_bytes: u64,
+        total_bytes: u64,
+        final_path: Option<PathBuf>,
+    ) {
+        let now = Instant::now();
+        let is_new = !self.active_transfers.contains_key(&transfer_id);
         let entry = self
             .active_transfers
             .entry(transfer_id.clone())
             .or_insert_with(|| TransferRecord {
                 transfer_id,
                 file_name: file_name.clone(),
-                direction: TransferDirection::Incoming,
-                peer_name: "Peer".to_string(),
+                direction,
+                peer_name: peer_name.clone(),
                 transferred_bytes: 0,
                 total_bytes,
                 speed_mbps: 0.0,
-                started_at: Instant::now(),
+                started_at: now,
+                last_speed_sample_at: now,
+                last_speed_sample_bytes: 0,
                 state: TransferState::InProgress,
-                final_path: None,
+                final_path: final_path.clone(),
             });
-        entry.transferred_bytes = received_bytes;
+
+        entry.file_name = file_name;
+        entry.transferred_bytes = transferred_bytes;
         entry.total_bytes = total_bytes;
-        let elapsed = entry.started_at.elapsed().as_secs_f64().max(0.05);
-        entry.speed_mbps = (received_bytes as f64) / (1024.0 * 1024.0) / elapsed;
-        let now = Instant::now();
-        let should_notify = self
-            .last_progress_repaint
-            .map(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(80))
-            .unwrap_or(true);
+        if final_path.is_some() {
+            entry.final_path = final_path;
+        }
+
+        let sample_dt = now.duration_since(entry.last_speed_sample_at).as_secs_f64();
+        if sample_dt >= 0.15 {
+            let delta_bytes = transferred_bytes.saturating_sub(entry.last_speed_sample_bytes);
+            let instant_mbps = (delta_bytes as f64) / (1024.0 * 1024.0) / sample_dt;
+            entry.speed_mbps = if entry.speed_mbps <= 0.001 {
+                instant_mbps
+            } else {
+                entry.speed_mbps * 0.45 + instant_mbps * 0.55
+            };
+            entry.last_speed_sample_at = now;
+            entry.last_speed_sample_bytes = transferred_bytes;
+        } else if entry.speed_mbps <= 0.001 && transferred_bytes > 0 {
+            let elapsed = now.duration_since(entry.started_at).as_secs_f64().max(0.02);
+            entry.speed_mbps = (transferred_bytes as f64) / (1024.0 * 1024.0) / elapsed;
+        }
+
+        let is_boundary = is_new || transferred_bytes == 0 || transferred_bytes >= total_bytes;
+        let should_notify = is_boundary
+            || self
+                .last_progress_repaint
+                .map(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(80))
+                .unwrap_or(true);
         if should_notify {
             self.last_progress_repaint = Some(now);
             self.notify_state_changed();
@@ -363,6 +432,7 @@ impl AppSharedState {
         final_path: Option<PathBuf>,
         state: TransferState,
     ) {
+        let now = Instant::now();
         let mut rec = self
             .active_transfers
             .remove(transfer_id)
@@ -374,7 +444,9 @@ impl AppSharedState {
                 transferred_bytes: total_bytes,
                 total_bytes,
                 speed_mbps: 0.0,
-                started_at: Instant::now(),
+                started_at: now,
+                last_speed_sample_at: now,
+                last_speed_sample_bytes: total_bytes,
                 state: state.clone(),
                 final_path: final_path.clone(),
             });

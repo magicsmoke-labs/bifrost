@@ -2,9 +2,12 @@ package com.bifrost.app.service
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import com.bifrost.app.crypto.BifrostCrypto
 import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.protocol.FileChunkFrame
@@ -19,9 +22,11 @@ data class CompletedIncomingFile(
     val transferId: String,
     val originId: String,
     val fileName: String,
+    val mimeType: String,
     val totalBytes: Long,
     val sha256Hex: String,
     val displayLocation: String,
+    val contentUri: Uri?,
 )
 
 /**
@@ -104,7 +109,7 @@ class BifrostIncomingTransferManager(
                 transferId = offer.transferId,
                 originId = originId,
                 sanitizedName = sanitized,
-                mimeType = offer.mimeType.ifBlank { "application/octet-stream" },
+                mimeType = resolveMimeType(offer.mimeType, sanitized),
                 totalBytes = offer.totalBytes,
                 chunkSize = offer.chunkSize,
                 totalChunks = offer.totalChunks,
@@ -192,14 +197,16 @@ class BifrostIncomingTransferManager(
                 )
             }
 
-            val finalLocation = publishToDownloadsBifrost(state)
+            val (finalLocation, contentUri) = publishToDownloadsBifrost(state)
             val completed = CompletedIncomingFile(
                 transferId = state.transferId,
                 originId = state.originId,
                 fileName = state.sanitizedName,
+                mimeType = state.mimeType,
                 totalBytes = state.totalBytes,
                 sha256Hex = actualFullHash,
                 displayLocation = finalLocation,
+                contentUri = contentUri,
             )
             return completed to state.originId
         } catch (t: Throwable) {
@@ -237,7 +244,19 @@ class BifrostIncomingTransferManager(
         return File(base, "BifrostStaging")
     }
 
-    private fun publishToDownloadsBifrost(state: ActiveTransfer): String {
+    private fun resolveMimeType(offeredMime: String, fileName: String): String {
+        val trimmed = offeredMime.trim()
+        if (trimmed.isNotEmpty() && !trimmed.equals("application/octet-stream", ignoreCase = true)) {
+            return trimmed
+        }
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return if (trimmed.isNotEmpty()) trimmed else "*/*"
+    }
+
+    private fun publishToDownloadsBifrost(state: ActiveTransfer): Pair<String, Uri?> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val resolver = context.contentResolver
@@ -264,7 +283,7 @@ class BifrostIncomingTransferManager(
                         }
                         resolver.update(uri, doneValues, null, null)
                         state.partFile.delete()
-                        return "Downloads/Bifrost/${state.sanitizedName}"
+                        return "Downloads/Bifrost/${state.sanitizedName}" to uri
                     } catch (t: Throwable) {
                         runCatching { resolver.delete(uri, null, null) }
                         throw t
@@ -294,7 +313,10 @@ class BifrostIncomingTransferManager(
             state.partFile.copyTo(finalFile, overwrite = true)
             state.partFile.delete()
         }
-        return finalFile.absolutePath
+        val contentUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", finalFile)
+        }.getOrNull()
+        return finalFile.absolutePath to contentUri
     }
 
     private fun collisionFreeFile(dir: File, name: String): File {

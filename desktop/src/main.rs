@@ -23,11 +23,11 @@ use sha2::{Digest, Sha256};
 use state::{
     now_epoch_ms, ActiveCallState, AppSharedState, CameraSessionState, EncodedVideoFrame,
     MirroredNotification, RemoteMediaState, ScreenSessionState, SharedState, TransferDirection,
-    TransferRecord, TransferState, UiAction,
+    TransferState, UiAction,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
@@ -442,11 +442,18 @@ async fn run_daemon(
                             warn!(error = %err, "Failed to cancel transfer");
                         }
                         if let Ok(mut guard) = shared.lock() {
-                            if let Some(rec) = guard.active_transfers.remove(&transfer_id) {
-                                let name = rec.file_name.clone();
-                                let dir = rec.direction;
-                                let peer = rec.peer_name.clone();
-                                let total = rec.total_bytes;
+                            if let Some((name, dir, peer, total)) = guard
+                                .active_transfers
+                                .get(&transfer_id)
+                                .map(|rec| {
+                                    (
+                                        rec.file_name.clone(),
+                                        rec.direction,
+                                        rec.peer_name.clone(),
+                                        rec.total_bytes,
+                                    )
+                                })
+                            {
                                 guard.complete_transfer(
                                     &transfer_id,
                                     name,
@@ -892,26 +899,34 @@ async fn run_daemon(
                             verified,
                             error: ack_err,
                         } => {
+                            let peer_name = resolve_peer_name(&mesh, &from_device_id).await;
                             if let Ok(mut guard) = shared.lock() {
                                 if verified {
                                     guard.received_acks.push(transfer_id.clone());
                                 }
-                                let peer_name = from_device_id.clone();
                                 let state = if verified {
                                     TransferState::Completed
                                 } else {
                                     TransferState::Failed(ack_err.clone().unwrap_or_else(|| "Verification failed".to_string()))
                                 };
-                                if let Some(rec) = guard.active_transfers.remove(&transfer_id) {
-                                    let fname = rec.file_name.clone();
-                                    let total = rec.total_bytes;
+                                if let Some((fname, total, final_path)) = guard
+                                    .active_transfers
+                                    .get(&transfer_id)
+                                    .map(|rec| {
+                                        (
+                                            rec.file_name.clone(),
+                                            rec.total_bytes,
+                                            rec.final_path.clone(),
+                                        )
+                                    })
+                                {
                                     guard.complete_transfer(
                                         &transfer_id,
                                         fname,
                                         TransferDirection::Outgoing,
                                         peer_name,
                                         total,
-                                        None,
+                                        final_path,
                                         state,
                                     );
                                 }
@@ -1169,35 +1184,97 @@ fn spawn_file_send(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
     let total_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let peer_label = target_device_id
-        .clone()
-        .unwrap_or_else(|| "All Devices".to_string());
 
     tokio::spawn(async move {
-        match mesh.send_file(path.clone(), target_device_id.clone()).await {
+        let peer_label = match &target_device_id {
+            Some(id) => resolve_peer_name(&mesh, id).await,
+            None => "All Devices".to_string(),
+        };
+
+        // Immediately show a preparing entry while SHA-256 hashing starts for large files.
+        let prep_id = format!("preparing-{}", Uuid::new_v4());
+        if let Ok(mut guard) = shared.lock() {
+            guard.upsert_outgoing_progress(
+                prep_id.clone(),
+                file_name.clone(),
+                peer_label.clone(),
+                0,
+                total_bytes,
+                Some(path.clone()),
+            );
+        }
+
+        let shared_progress = Arc::clone(&shared);
+        let peer_label_progress = peer_label.clone();
+        let path_progress = path.clone();
+        let prep_id_progress = prep_id.clone();
+        let mut real_tid_seen = false;
+        let mut last_tid: Option<String> = None;
+
+        let res = mesh
+            .send_file_with_progress(
+                path.clone(),
+                None,
+                target_device_id.clone(),
+                |tid, fname, sent, total| {
+                    last_tid = Some(tid.to_string());
+                    if let Ok(mut guard) = shared_progress.lock() {
+                        if !real_tid_seen {
+                            real_tid_seen = true;
+                            guard.active_transfers.remove(&prep_id_progress);
+                        }
+                        guard.upsert_outgoing_progress(
+                            tid.to_string(),
+                            fname.to_string(),
+                            peer_label_progress.clone(),
+                            sent,
+                            total,
+                            Some(path_progress.clone()),
+                        );
+                    }
+                },
+            )
+            .await;
+
+        match res {
             Ok(transfer_id) => {
                 info!(transfer_id = %transfer_id, file = %file_name, "File transfer dispatched");
                 if let Ok(mut guard) = shared.lock() {
-                    guard.active_transfers.insert(
-                        transfer_id.clone(),
-                        TransferRecord {
-                            transfer_id,
-                            file_name,
-                            direction: TransferDirection::Outgoing,
-                            peer_name: peer_label,
-                            transferred_bytes: total_bytes,
-                            total_bytes,
-                            speed_mbps: 0.0,
-                            started_at: Instant::now(),
-                            state: TransferState::InProgress,
-                            final_path: Some(path),
-                        },
+                    guard.active_transfers.remove(&prep_id);
+                    guard.upsert_outgoing_progress(
+                        transfer_id,
+                        file_name,
+                        peer_label,
+                        total_bytes,
+                        total_bytes,
+                        Some(path),
                     );
-                    guard.notify_state_changed();
                 }
             }
             Err(err) => {
-                error!(error = %err, file = %file_name, "Failed to send file");
+                let is_cancelled = matches!(
+                    &err,
+                    bifrost_core::error::CoreError::Io(io_err)
+                        if io_err.kind() == std::io::ErrorKind::Interrupted
+                );
+                if !is_cancelled {
+                    error!(error = %err, file = %file_name, "Failed to send file");
+                }
+                if let Ok(mut guard) = shared.lock() {
+                    guard.active_transfers.remove(&prep_id);
+                    if !is_cancelled {
+                        let fail_id = last_tid.unwrap_or(prep_id);
+                        guard.complete_transfer(
+                            &fail_id,
+                            file_name,
+                            TransferDirection::Outgoing,
+                            peer_label,
+                            total_bytes,
+                            Some(path),
+                            TransferState::Failed(err.to_string()),
+                        );
+                    }
+                }
             }
         }
     });

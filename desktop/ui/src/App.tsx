@@ -1,4 +1,13 @@
-import { AlertCircle, BellOff, BellRing, CheckCircle2, Info, UploadCloud } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  BellOff,
+  BellRing,
+  CheckCircle2,
+  Info,
+  UploadCloud,
+} from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
 import { ClipboardView } from "./components/views/ClipboardView";
 import { FileTransferView } from "./components/views/FileTransferView";
@@ -7,6 +16,7 @@ import { NotificationsMediaView } from "./components/views/NotificationsMediaVie
 import { SettingsQrView } from "./components/views/SettingsQrView";
 import { StreamView } from "./components/views/StreamView";
 import { useBifrostDashboard } from "./hooks/useBifrostDashboard";
+import { formatBytes, formatSpeed } from "./lib/format";
 import * as api from "./lib/tauri";
 
 export function App() {
@@ -61,6 +71,7 @@ export function App() {
         onSelectTab={setActiveTab}
         appVersion={snapshot.app_version}
         peerCount={snapshot.peers.length}
+        activeTransferCount={snapshot.active_transfers.length}
         notifCount={snapshot.notifications.length}
         syncPaused={snapshot.sync_paused}
         listenAddr={snapshot.listen_addr}
@@ -69,6 +80,52 @@ export function App() {
       />
 
       <main className="relative flex-1 overflow-y-auto px-7 py-6">
+        {/* Global Live File Transfer Bar (visible while browsing other tabs) */}
+        {activeTab !== "transfers" && snapshot.active_transfers.length > 0 && (() => {
+          const primary = snapshot.active_transfers[0];
+          const pct =
+            primary.total_bytes > 0
+              ? Math.min(100, Math.round((primary.transferred_bytes / primary.total_bytes) * 100))
+              : 0;
+          return (
+            <button
+              type="button"
+              onClick={() => setActiveTab("transfers")}
+              className="mb-5 block w-full cursor-pointer rounded-2xl border border-continuity-blue/30 bg-gradient-to-r from-continuity-blue/[0.14] to-continuity-teal/[0.06] px-4 py-3 text-left shadow-glass transition hover:border-continuity-blue/50"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-slate-100">
+                  {primary.direction === "outgoing" ? (
+                    <ArrowUpRight className="h-4 w-4 shrink-0 text-continuity-blue" aria-hidden="true" />
+                  ) : (
+                    <ArrowDownLeft className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {primary.direction === "outgoing" ? "Sending" : "Receiving"} {primary.file_name}
+                  </span>
+                  {snapshot.active_transfers.length > 1 && (
+                    <span className="shrink-0 rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-slate-300">
+                      +{snapshot.active_transfers.length - 1} more
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2.5 font-mono text-[11px] tabular-nums">
+                  <span className="font-semibold text-blue-200">{formatSpeed(primary.speed_mbps)}</span>
+                  <span className="text-slate-400">
+                    {formatBytes(primary.transferred_bytes)} / {formatBytes(primary.total_bytes)}
+                  </span>
+                  <span className="font-semibold text-white">{pct}%</span>
+                </div>
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/35">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-continuity-blue to-continuity-teal transition-[width] duration-150 ease-apple"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            </button>
+          );
+        })()}
         {/* Global Find My Device ring banner */}
         {snapshot.ring_active && (
           <div className="mb-5 flex animate-slide-down items-center justify-between gap-3 rounded-2xl border border-continuity-amber/30 bg-gradient-to-r from-continuity-amber/[0.16] to-continuity-amber/[0.06] px-4 py-2.5 shadow-glass">

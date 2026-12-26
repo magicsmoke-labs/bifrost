@@ -53,7 +53,7 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const OUTBOUND_QUEUE_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_VIDEO_FRAMES: usize = 2;
 const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-const PEER_OUTBOUND_CHANNEL_CAP: usize = 256;
+const PEER_OUTBOUND_CHANNEL_CAP: usize = 64;
 const EVENT_CHANNEL_CAP: usize = 1024;
 const WS_PATH_V2: &str = "/v2/bifrost";
 
@@ -578,6 +578,7 @@ struct MeshState {
     local_status: Mutex<LocalStatus>,
     clipboard: Mutex<ClipboardTracker>,
     transfers: Mutex<IncomingTransferManager>,
+    cancelled_outgoing: Mutex<HashSet<String>>,
     router: Mutex<RouterState>,
 }
 
@@ -2525,6 +2526,7 @@ impl MeshNode {
                 download_dir,
                 DEFAULT_MAX_FILE_BYTES,
             )),
+            cancelled_outgoing: Mutex::new(HashSet::new()),
             router: Mutex::new(RouterState::new()),
         });
 
@@ -2722,6 +2724,25 @@ impl MeshNodeHandle {
         override_file_name: Option<String>,
         target_device_id: Option<String>,
     ) -> Result<String, CoreError> {
+        self.send_file_with_progress(
+            file_path,
+            override_file_name,
+            target_device_id,
+            |_, _, _, _| {},
+        )
+        .await
+    }
+
+    pub async fn send_file_with_progress<F>(
+        &self,
+        file_path: PathBuf,
+        override_file_name: Option<String>,
+        target_device_id: Option<String>,
+        mut on_progress: F,
+    ) -> Result<String, CoreError>
+    where
+        F: FnMut(&str, &str, u64, u64) + Send,
+    {
         let (transfer_id, mut offer) = prepare_file_offer(&file_path, DEFAULT_CHUNK_SIZE).await?;
         let tid_str = transfer_id.to_string();
 
@@ -2734,15 +2755,22 @@ impl MeshNodeHandle {
             }
         }
 
-        let total_chunks = match &offer {
-            PacketPayload::FileOffer { total_chunks, .. } => *total_chunks,
-            _ => 0,
+        let (final_file_name, total_bytes, total_chunks) = match &offer {
+            PacketPayload::FileOffer {
+                file_name,
+                total_bytes,
+                total_chunks,
+                ..
+            } => (file_name.clone(), *total_bytes, *total_chunks),
+            _ => (String::new(), 0, 0),
         };
 
         let targets = {
             let router = self.state.router.lock().await;
             router.resolve_targets_for_originated(target_device_id.as_deref())
         };
+
+        on_progress(&tid_str, &final_file_name, 0, total_bytes);
 
         // Send FileOffer control envelope.
         let offer_ts = self.state.tick_lamport().await;
@@ -2764,7 +2792,19 @@ impl MeshNodeHandle {
         // Stream file in DEFAULT_CHUNK_SIZE (64 KiB) chunks.
         let mut file = tokio::fs::File::open(&file_path).await?;
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE as usize];
+        let mut sent_bytes: u64 = 0;
         for chunk_index in 0..total_chunks {
+            let is_cancelled = {
+                let mut cancelled = self.state.cancelled_outgoing.lock().await;
+                cancelled.remove(&tid_str)
+            };
+            if is_cancelled {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Transfer cancelled",
+                )));
+            }
+
             let mut filled = 0usize;
             while filled < buf.len() {
                 let n = file.read(&mut buf[filled..]).await?;
@@ -2787,6 +2827,8 @@ impl MeshNodeHandle {
             for tx in &targets {
                 let _ = tx.send(OutboundFrame::FileChunk(body.clone())).await;
             }
+            sent_bytes = sent_bytes.saturating_add(filled as u64);
+            on_progress(&tid_str, &final_file_name, sent_bytes, total_bytes);
         }
 
         // Send FileComplete control envelope.
@@ -2827,6 +2869,10 @@ impl MeshNodeHandle {
         {
             let mut mgr = self.state.transfers.lock().await;
             let _ = mgr.handle_cancel(&transfer_id).await;
+        }
+        {
+            let mut cancelled = self.state.cancelled_outgoing.lock().await;
+            cancelled.insert(transfer_id.clone());
         }
         self.send_payload(
             None,

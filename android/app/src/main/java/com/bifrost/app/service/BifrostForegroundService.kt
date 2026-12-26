@@ -51,7 +51,9 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Single persistent foreground service managing Bifrost v2:
@@ -68,8 +70,11 @@ class BifrostForegroundService : LifecycleService() {
         private const val TAG = "BifrostService"
         private const val CHANNEL_SERVICE = "bifrost_service"
         private const val CHANNEL_TRANSFERS = "bifrost_transfers"
+        private const val CHANNEL_TRANSFER_PROGRESS = "bifrost_transfer_progress"
         private const val NOTIF_ID_SERVICE = 9477
         private const val NOTIF_ID_TRANSFER_BASE = 9500
+        private const val NOTIF_ID_TRANSFER_PROGRESS_BASE = 10500
+        private const val TRANSFER_NOTIF_THROTTLE_MS = 250L
 
         const val ACTION_START = "com.bifrost.app.action.START"
         const val ACTION_STOP = "com.bifrost.app.action.STOP"
@@ -279,6 +284,16 @@ class BifrostForegroundService : LifecycleService() {
     private lateinit var screenMirrorStreamer: ScreenMirrorStreamer
     private lateinit var remoteInputInjector: RemoteInputInjector
     private lateinit var remoteCameraController: RemoteCameraController
+
+    private class TransferNotifTracker(
+        val startedAtMs: Long,
+        var lastNotifMs: Long = 0L,
+        var lastSampleMs: Long = startedAtMs,
+        var lastSampleBytes: Long = 0L,
+        var smoothedBytesPerSec: Double = 0.0,
+    )
+
+    private val transferNotifTrackers = ConcurrentHashMap<String, TransferNotifTracker>()
 
     private var clipboardTracker: ClipboardTracker? = null
     private var clipboardController: ClipboardController? = null
@@ -576,6 +591,7 @@ class BifrostForegroundService : LifecycleService() {
         clipboardController?.stop()
         wsClient.stop()
         transferManager.cancelAll()
+        cancelAllTransferProgressNotifications()
         BifrostRepository.updateServiceRunning(false)
         super.onDestroy()
     }
@@ -837,9 +853,18 @@ class BifrostForegroundService : LifecycleService() {
                     try {
                         val progress = transferManager.handleOffer(envelope.originId, payload)
                         BifrostRepository.upsertTransfer(progress)
+                        showTransferProgressNotification(
+                            transferId = progress.transferId,
+                            fileName = progress.fileName,
+                            direction = "receiving",
+                            transferredBytes = 0L,
+                            totalBytes = progress.totalBytes,
+                            force = true,
+                        )
                         BifrostRepository.addLog("Receiving file: ${payload.fileName}")
                     } catch (t: Throwable) {
                         Log.e(TAG, "Failed to accept file_offer: ${t.message}")
+                        cancelTransferProgressNotification(payload.transferId)
                         sendFileAck(envelope.originId, payload.transferId, false, false, t.message)
                     }
                 }
@@ -850,6 +875,7 @@ class BifrostForegroundService : LifecycleService() {
                         ?: envelope.originId
                     try {
                         val (completed, senderId) = transferManager.handleComplete(payload.transferId)
+                        cancelTransferProgressNotification(completed.transferId)
                         BifrostRepository.upsertTransfer(
                             TransferProgressState(
                                 transferId = completed.transferId,
@@ -870,9 +896,10 @@ class BifrostForegroundService : LifecycleService() {
                         )
                         BifrostRepository.addLog("Saved ${completed.fileName} -> ${completed.displayLocation}")
                         sendFileAck(senderId, completed.transferId, true, true, null)
-                        showTransferCompleteNotification(completed.fileName, completed.displayLocation)
+                        showTransferCompleteNotification(completed)
                     } catch (t: Throwable) {
                         Log.e(TAG, "File verification failed: ${t.message}")
+                        cancelTransferProgressNotification(payload.transferId)
                         BifrostRepository.upsertTransfer(
                             TransferProgressState(
                                 transferId = payload.transferId,
@@ -891,6 +918,7 @@ class BifrostForegroundService : LifecycleService() {
             is PacketPayload.FileCancel -> {
                 incomingTransferExecutor.execute {
                     transferManager.handleCancel(payload.transferId)
+                    cancelTransferProgressNotification(payload.transferId)
                     BifrostRepository.addLog("Transfer cancelled: ${payload.transferId.take(8)}")
                 }
             }
@@ -1055,8 +1083,17 @@ class BifrostForegroundService : LifecycleService() {
             try {
                 val progress = transferManager.handleChunk(chunk)
                 BifrostRepository.upsertTransfer(progress)
+                showTransferProgressNotification(
+                    transferId = progress.transferId,
+                    fileName = progress.fileName,
+                    direction = "receiving",
+                    transferredBytes = progress.transferredBytes,
+                    totalBytes = progress.totalBytes,
+                    force = progress.transferredBytes >= progress.totalBytes,
+                )
             } catch (t: Throwable) {
                 Log.e(TAG, "Chunk error for ${chunk.transferId}: ${t.message}")
+                cancelTransferProgressNotification(chunk.transferId.toString())
                 val originId = transferManager.originForTransfer(chunk.transferId.toString())
                 if (originId != null) {
                     sendFileAck(originId, chunk.transferId.toString(), false, false, t.message)
@@ -1188,6 +1225,14 @@ class BifrostForegroundService : LifecycleService() {
                         totalBytes = totalBytes,
                     )
                 )
+                showTransferProgressNotification(
+                    transferId = transferId,
+                    fileName = fileName,
+                    direction = "sending",
+                    transferredBytes = 0L,
+                    totalBytes = totalBytes,
+                    force = true,
+                )
                 BifrostRepository.addLog("Sending $fileName ($totalBytes B)...")
 
                 var chunkIndex = 0L
@@ -1218,6 +1263,14 @@ class BifrostForegroundService : LifecycleService() {
                                     totalBytes = totalBytes,
                                 )
                             )
+                            showTransferProgressNotification(
+                                transferId = transferId,
+                                fileName = fileName,
+                                direction = "sending",
+                                transferredBytes = sentBytes,
+                                totalBytes = totalBytes,
+                                force = sentBytes >= totalBytes,
+                            )
                         }
                     } ?: throw IllegalStateException("Unable to re-open stream for $fileName")
                 }
@@ -1239,6 +1292,8 @@ class BifrostForegroundService : LifecycleService() {
                 }
                 wsClient.sendControlEnvelope(completeEnv, bufferOnDisconnect = false)
 
+                cancelTransferProgressNotification(transferId)
+                showOutgoingTransferCompleteNotification(transferId, fileName, totalBytes)
                 BifrostRepository.recordSentFileSha256(fileShaHex)
                 BifrostRepository.upsertTransfer(
                     TransferProgressState(
@@ -1253,6 +1308,7 @@ class BifrostForegroundService : LifecycleService() {
                 BifrostRepository.addLog("Sent $fileName")
             } catch (t: Throwable) {
                 Log.e(TAG, "File send failed: ${t.message}", t)
+                cancelTransferProgressNotification(transferId)
                 BifrostRepository.upsertTransfer(
                     TransferProgressState(
                         transferId = transferId,
@@ -1348,10 +1404,21 @@ class BifrostForegroundService : LifecycleService() {
             "Bifrost File Transfers",
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Notifications when files arrive in Downloads/Bifrost"
+            description = "Notifications when files finish transferring"
+        }
+        val transferProgressChannel = NotificationChannel(
+            CHANNEL_TRANSFER_PROGRESS,
+            "Bifrost Transfer Progress",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Live progress bar and speed during active file transfers"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
         }
         notificationManager.createNotificationChannel(serviceChannel)
         notificationManager.createNotificationChannel(transferChannel)
+        notificationManager.createNotificationChannel(transferProgressChannel)
     }
 
     private fun refreshForegroundServiceTypes() {
@@ -1443,16 +1510,189 @@ class BifrostForegroundService : LifecycleService() {
             .build()
     }
 
-    private fun showTransferCompleteNotification(fileName: String, location: String) {
+    private fun transferNotifSlot(transferId: String): Int =
+        (transferId.hashCode() and 0x7FFF_FFFF) % 1000
+
+    private fun showTransferProgressNotification(
+        transferId: String,
+        fileName: String,
+        direction: String,
+        transferredBytes: Long,
+        totalBytes: Long,
+        force: Boolean = false,
+    ) {
+        val now = System.currentTimeMillis()
+        val tracker = transferNotifTrackers.computeIfAbsent(transferId) {
+            TransferNotifTracker(startedAtMs = now)
+        }
+
+        val speedBytesPerSec = synchronized(tracker) {
+            if (!force && now - tracker.lastNotifMs < TRANSFER_NOTIF_THROTTLE_MS) {
+                return
+            }
+            val sampleDtMs = now - tracker.lastSampleMs
+            if (sampleDtMs >= 200L) {
+                val deltaBytes = (transferredBytes - tracker.lastSampleBytes).coerceAtLeast(0L)
+                val instantBps = (deltaBytes.toDouble() * 1000.0) / sampleDtMs.toDouble()
+                tracker.smoothedBytesPerSec = if (tracker.smoothedBytesPerSec <= 1.0) {
+                    instantBps
+                } else {
+                    tracker.smoothedBytesPerSec * 0.45 + instantBps * 0.55
+                }
+                tracker.lastSampleMs = now
+                tracker.lastSampleBytes = transferredBytes
+            } else if (tracker.smoothedBytesPerSec <= 1.0 && transferredBytes > 0L) {
+                val elapsedMs = (now - tracker.startedAtMs).coerceAtLeast(50L)
+                tracker.smoothedBytesPerSec =
+                    (transferredBytes.toDouble() * 1000.0) / elapsedMs.toDouble()
+            }
+            tracker.lastNotifMs = now
+            tracker.smoothedBytesPerSec
+        }
+
+        val pct = if (totalBytes > 0L) {
+            ((transferredBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+        val verb = if (direction == "sending") "Sending" else "Receiving"
+        val speedPart = formatSpeedBytesPerSec(speedBytesPerSec)
+        val detail = buildString {
+            append("$pct%")
+            if (totalBytes > 0L) {
+                append(" • ${formatBytesHuman(transferredBytes)} / ${formatBytesHuman(totalBytes)}")
+            }
+            if (speedPart != null) {
+                append(" • $speedPart")
+            }
+        }
+
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val slot = transferNotifSlot(transferId)
+        val openPending = PendingIntent.getActivity(
+            this,
+            NOTIF_ID_TRANSFER_PROGRESS_BASE + slot,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_TRANSFER_PROGRESS)
+            .setSmallIcon(R.drawable.ic_bifrost_notification)
+            .setContentTitle("$verb $fileName")
+            .setContentText(detail)
+            .setProgress(100, pct, totalBytes <= 0L)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setContentIntent(openPending)
+            .build()
+
+        runCatching {
+            notificationManager.notify(NOTIF_ID_TRANSFER_PROGRESS_BASE + slot, notif)
+        }
+    }
+
+    private fun cancelTransferProgressNotification(transferId: String) {
+        transferNotifTrackers.remove(transferId)
+        val slot = transferNotifSlot(transferId)
+        runCatching {
+            notificationManager.cancel(NOTIF_ID_TRANSFER_PROGRESS_BASE + slot)
+        }
+    }
+
+    private fun cancelAllTransferProgressNotifications() {
+        val ids = transferNotifTrackers.keys.toList()
+        for (id in ids) {
+            cancelTransferProgressNotification(id)
+        }
+    }
+
+    private fun showTransferCompleteNotification(completed: CompletedIncomingFile) {
+        val slot = transferNotifSlot(completed.transferId)
+        val notifId = NOTIF_ID_TRANSFER_BASE + slot
+
+        val openIntent = if (completed.contentUri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(completed.contentUri, completed.mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val subtitle = if (completed.contentUri != null) {
+            "Tap to open • ${formatBytesHuman(completed.totalBytes)} • ${completed.displayLocation}"
+        } else {
+            "Saved to ${completed.displayLocation}"
+        }
+
         val notif = NotificationCompat.Builder(this, CHANNEL_TRANSFERS)
             .setSmallIcon(R.drawable.ic_bifrost_notification)
-            .setContentTitle("Received $fileName")
-            .setContentText("Saved to $location")
+            .setContentTitle("Received ${completed.fileName}")
+            .setContentText(subtitle)
+            .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
-        notificationManager.notify(
-            NOTIF_ID_TRANSFER_BASE + (fileName.hashCode() and 0x3FF),
-            notif,
+        runCatching {
+            notificationManager.notify(notifId, notif)
+        }
+    }
+
+    private fun showOutgoingTransferCompleteNotification(
+        transferId: String,
+        fileName: String,
+        totalBytes: Long,
+    ) {
+        val slot = transferNotifSlot(transferId)
+        val notifId = NOTIF_ID_TRANSFER_BASE + slot
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val notif = NotificationCompat.Builder(this, CHANNEL_TRANSFERS)
+            .setSmallIcon(R.drawable.ic_bifrost_notification)
+            .setContentTitle("Sent $fileName")
+            .setContentText("Transferred ${formatBytesHuman(totalBytes)}")
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+        runCatching {
+            notificationManager.notify(notifId, notif)
+        }
+    }
+
+    private fun formatBytesHuman(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    }
+
+    private fun formatSpeedBytesPerSec(bytesPerSec: Double): String? {
+        if (bytesPerSec <= 1024.0) return null
+        val mbps = bytesPerSec / (1024.0 * 1024.0)
+        return if (mbps >= 1.0) {
+            String.format(Locale.US, "%.1f MB/s", mbps)
+        } else {
+            String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
+        }
     }
 }

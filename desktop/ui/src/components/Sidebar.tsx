@@ -18,6 +18,7 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   appVersion: string;
   peerCount: number;
+  activeTransferCount: number;
   notifCount: number;
   syncPaused: boolean;
   listenAddr: string | null;
@@ -73,6 +74,7 @@ export function Sidebar({
   onSelectTab,
   appVersion,
   peerCount,
+  activeTransferCount,
   notifCount,
   syncPaused,
   listenAddr,
@@ -161,7 +163,14 @@ export function Sidebar({
         <div className="section-label px-2.5 pb-1.5">Workspace</div>
         {NAV_ITEMS.map(({ id, label, shortcut, Icon, tint }) => {
           const isActive = activeTab === id;
-          const badge = id === "mesh" ? peerCount : id === "notifications" ? notifCount : 0;
+          const badge =
+            id === "mesh"
+              ? peerCount
+              : id === "transfers"
+                ? activeTransferCount
+                : id === "notifications"
+                  ? notifCount
+                  : 0;
           return (
             <button
               key={id}

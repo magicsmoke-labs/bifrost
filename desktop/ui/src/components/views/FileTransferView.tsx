@@ -5,7 +5,7 @@ import {
   UploadCloud,
   XCircle,
 } from "lucide-react";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatEta, formatSpeed } from "../../lib/format";
 import type { PeerDto, TransferDto } from "../../types";
 
 interface FileTransferViewProps {
@@ -116,6 +116,8 @@ export function FileTransferView({
               tr.total_bytes > 0
                 ? Math.min(100, Math.round((tr.transferred_bytes / tr.total_bytes) * 100))
                 : 0;
+            const eta = formatEta(tr.transferred_bytes, tr.total_bytes, tr.speed_mbps);
+            const isVerifying = tr.direction === "outgoing" && tr.total_bytes > 0 && pct >= 100;
             return (
               <div key={tr.transfer_id} className="glass-card p-4">
                 <div className="flex items-center justify-between gap-3">
@@ -131,11 +133,13 @@ export function FileTransferView({
                     <span className="truncate text-xs font-semibold text-slate-100">
                       {tr.file_name}
                     </span>
-                    <span className="text-[11px] text-slate-400">→ {tr.peer_name}</span>
+                    <span className="shrink-0 text-[11px] text-slate-400">
+                      {tr.direction === "outgoing" ? "→" : "←"} {tr.peer_name}
+                    </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-3">
-                    <span className="font-mono text-xs font-medium text-blue-300">
-                      {tr.speed_mbps.toFixed(2)} MB/s
+                    <span className="rounded-full border border-blue-400/20 bg-blue-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-blue-200">
+                      {formatSpeed(tr.speed_mbps)}
                     </span>
                     <button
                       type="button"
@@ -148,17 +152,22 @@ export function FileTransferView({
                   </div>
                 </div>
 
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-black/30 shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]">
+                <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-black/35 shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-continuity-blue to-continuity-teal shadow-[0_0_12px_rgba(10,132,255,0.5)] transition-[width] duration-300 ease-apple"
+                    className={`h-full rounded-full transition-[width] duration-150 ease-apple ${
+                      tr.direction === "outgoing"
+                        ? "bg-gradient-to-r from-continuity-blue to-continuity-teal shadow-[0_0_12px_rgba(10,132,255,0.5)]"
+                        : "bg-gradient-to-r from-emerald-500 to-continuity-teal shadow-[0_0_12px_rgba(48,209,88,0.45)]"
+                    }`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>
-                <div className="mt-1.5 flex justify-between font-mono text-[10.5px] text-slate-400">
+                <div className="mt-1.5 flex items-center justify-between font-mono text-[10.5px] tabular-nums text-slate-400">
                   <span>
                     {formatBytes(tr.transferred_bytes)} / {formatBytes(tr.total_bytes)}
+                    {isVerifying ? " · Verifying checksum…" : eta ? ` · ${eta}` : ""}
                   </span>
-                  <span>{pct}%</span>
+                  <span className="font-semibold text-slate-200">{pct}%</span>
                 </div>
               </div>
             );
@@ -200,6 +209,9 @@ export function FileTransferView({
                     </div>
                     <div className="truncate text-[11px] text-slate-400">
                       {tr.peer_name} · {formatBytes(tr.total_bytes)}
+                      {tr.state === "completed" && tr.speed_mbps > 0.01
+                        ? ` · ${formatSpeed(tr.speed_mbps)}`
+                        : ""}
                       {tr.final_path ? ` · ${tr.final_path}` : ""}
                     </div>
                   </div>
