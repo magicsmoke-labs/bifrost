@@ -265,12 +265,17 @@ class BifrostWebSocketClient(
     fun setWifiDirectLink(network: Network?, endpointUrl: String?) {
         val cleanUrl = endpointUrl?.trim()?.takeIf { it.isNotBlank() }
         val changed = wifiDirectNetwork !== network || wifiDirectEndpoint != cleanUrl
+        val oldClient = wifiDirectHttpClient
         wifiDirectNetwork = network
         wifiDirectEndpoint = cleanUrl
         wifiDirectHttpClient = if (network != null && cleanUrl != null) {
             buildHttpClient(network.socketFactory)
         } else {
             null
+        }
+        if (oldClient != null && oldClient !== wifiDirectHttpClient) {
+            runCatching { oldClient.connectionPool.evictAll() }
+            runCatching { oldClient.dispatcher.executorService.shutdown() }
         }
         networkAvailable.value = checkNetworkNow()
         if (!changed) return
@@ -519,7 +524,7 @@ class BifrostWebSocketClient(
             if (!availableNow) {
                 forceDropConnection()
             } else if (reason == "wifi_upgrade" &&
-                currentTransportKind != TransportKind.LAN &&
+                currentTransportKind == TransportKind.TAILSCALE &&
                 configuredEndpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
             ) {
                 Log.i(TAG, "Network stabilized on Wi-Fi; upgrading from ${currentTransportKind.wireName} to LAN")
@@ -584,8 +589,8 @@ class BifrostWebSocketClient(
                 hasFastLocal && transportKind != TransportKind.LAN && transportKind != TransportKind.WIFI_DIRECT -> TAILSCALE_STAGGER_MS
                 else -> 0L
             }
-            val clientForAttempt = if (isBoundWfd && activeWfdClient != null) {
-                activeWfdClient
+            val clientForAttempt = if (isBoundWfd) {
+                requireNotNull(activeWfdClient)
             } else {
                 okHttpClient
             }

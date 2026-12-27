@@ -1103,8 +1103,23 @@ fn save_settings(
 }
 
 #[tauri::command]
-fn set_wifi_direct_enabled(enabled: bool, bridge: State<'_, TauriBridgeState>) {
-    let _ = bridge.action_tx.send(UiAction::SetWifiDirectEnabled(enabled));
+async fn set_wifi_direct_enabled(
+    enabled: bool,
+    bridge: State<'_, TauriBridgeState>,
+) -> Result<WifiDirectStatus, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    bridge
+        .action_tx
+        .send(UiAction::SetWifiDirectEnabled {
+            enabled,
+            reply: Some(tx),
+        })
+        .map_err(|_| "Daemon action channel closed".to_string())?;
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(_)) => Err("Wi-Fi Direct operation cancelled".to_string()),
+        Err(_) => Err("Timed out waiting for Wi-Fi Direct toggle".to_string()),
+    }
 }
 
 #[tauri::command]

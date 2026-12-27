@@ -307,8 +307,8 @@ export async function saveSettings(settings: DesktopSettingsDto): Promise<Pairin
   return invoke<PairingInfoDto>("save_settings", { settings });
 }
 
-export async function setWifiDirectEnabled(enabled: boolean): Promise<void> {
-  await invoke("set_wifi_direct_enabled", { enabled });
+export async function setWifiDirectEnabled(enabled: boolean): Promise<DashboardSnapshotDto["wifi_direct"]> {
+  return invoke<DashboardSnapshotDto["wifi_direct"]>("set_wifi_direct_enabled", { enabled });
 }
 
 export async function refreshWifiDirect(): Promise<void> {

@@ -182,6 +182,7 @@
                 <action android:name="com.bifrost.app.DEBUG_SEND_FILE" />
                 <action android:name="com.bifrost.app.DEBUG_DROP_CONNECTION" />
                 <action android:name="com.bifrost.app.DEBUG_DUMP_STATE" />
+                <action android:name="com.bifrost.app.DEBUG_WIFI_DIRECT" />
             </intent-filter>
         </receiver>
 

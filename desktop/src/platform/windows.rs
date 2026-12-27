@@ -1432,9 +1432,12 @@ impl WifiDirectController for WindowsWifiDirectController {
         let Ok(mut guard) = self.inner.lock() else {
             return WifiDirectStatus::default();
         };
+        let was_active = guard.publisher.is_some() || guard.status.active;
         Self::stop_locked(&mut guard);
         guard.status.error = None;
-        info!("Windows Wi-Fi Direct Autonomous Group Owner stopped");
+        if was_active {
+            info!("Windows Wi-Fi Direct Autonomous Group Owner stopped");
+        }
         guard.status.clone()
     }
 }

@@ -222,7 +222,7 @@ class WifiDirectManager(
             synchronized(lock) {
                 activeNetworkCallback = callback
             }
-            connectivityManager.requestNetwork(request, callback)
+            connectivityManager.requestNetwork(request, callback, 30_000)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to request Wi-Fi Direct network: ${t.message}", t)
             callbacks.onStateChanged(

@@ -165,6 +165,11 @@ struct WindowActionReq {
     action: String,
 }
 
+#[derive(Deserialize)]
+struct WifiDirectReq {
+    enabled: bool,
+}
+
 async fn handle_request(
     req: HttpRequest,
     mesh: &MeshNodeHandle,
@@ -209,6 +214,7 @@ async fn handle_request(
                     s.is_window_open(),
                     s.frontend_ready_count
                         .load(std::sync::atomic::Ordering::Acquire),
+                    s.wifi_direct.clone(),
                 )
             });
             let (
@@ -223,6 +229,7 @@ async fn handle_request(
                 last_opened_url,
                 gui_window_open,
                 frontend_ready_count,
+                wifi_direct,
             ) = snap.unwrap_or_default();
 
             (
@@ -243,6 +250,7 @@ async fn handle_request(
                     "last_opened_url": last_opened_url,
                     "gui_window_open": gui_window_open,
                     "frontend_ready_count": frontend_ready_count,
+                    "wifi_direct": wifi_direct,
                 }),
             )
         }
@@ -432,6 +440,32 @@ async fn handle_request(
                     json!({ "ok": false, "error": format!("Unknown window action '{other}'") }),
                 ),
             }
+        }
+        ("POST", "/wifi-direct") => {
+            let parsed: WifiDirectReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        400,
+                        "Bad Request",
+                        json!({ "ok": false, "error": format!("Invalid JSON: {err}") }),
+                    );
+                }
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = action_tx.send(UiAction::SetWifiDirectEnabled {
+                enabled: parsed.enabled,
+                reply: Some(tx),
+            });
+            let status = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+                Ok(Ok(st)) => st,
+                _ => shared
+                    .lock()
+                    .ok()
+                    .map(|s| s.wifi_direct.clone())
+                    .unwrap_or_default(),
+            };
+            (200, "OK", json!({ "ok": true, "wifi_direct": status }))
         }
         ("POST", "/drop-peers") => {
             mesh.force_disconnect_all().await;

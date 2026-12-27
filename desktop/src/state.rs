@@ -486,7 +486,7 @@ impl AppSharedState {
 
 pub type SharedState = Arc<Mutex<AppSharedState>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum UiAction {
     TogglePause,
     StopLocalRing,
@@ -574,7 +574,10 @@ pub enum UiAction {
         volume_percent: Option<u8>,
     },
     SaveSettings(DesktopConfig),
-    SetWifiDirectEnabled(bool),
+    SetWifiDirectEnabled {
+        enabled: bool,
+        reply: Option<tokio::sync::oneshot::Sender<WifiDirectStatus>>,
+    },
     RefreshWifiDirect,
     Quit,
 }

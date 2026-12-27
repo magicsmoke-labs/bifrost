@@ -33,6 +33,7 @@ class BifrostDebugReceiver : BroadcastReceiver() {
         const val ACTION_DEBUG_SEND_FILE = "com.bifrost.app.DEBUG_SEND_FILE"
         const val ACTION_DEBUG_DROP_CONNECTION = "com.bifrost.app.DEBUG_DROP_CONNECTION"
         const val ACTION_DEBUG_DUMP_STATE = "com.bifrost.app.DEBUG_DUMP_STATE"
+        const val ACTION_DEBUG_WIFI_DIRECT = "com.bifrost.app.DEBUG_WIFI_DIRECT"
 
         private val debugScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
@@ -121,6 +122,13 @@ class BifrostDebugReceiver : BroadcastReceiver() {
             }
             ACTION_DEBUG_DUMP_STATE -> {
                 BifrostRepository.dumpE2eStateToFile(appContext)
+            }
+            ACTION_DEBUG_WIFI_DIRECT -> {
+                when (intent.getStringExtra("mode")?.lowercase()) {
+                    "connect" -> BifrostForegroundService.connectWifiDirect(appContext)
+                    "host" -> BifrostForegroundService.hostWifiDirectGroup(appContext)
+                    "disconnect" -> BifrostForegroundService.disconnectWifiDirect(appContext)
+                }
             }
         }
     }

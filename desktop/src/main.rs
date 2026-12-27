@@ -754,7 +754,10 @@ async fn run_daemon(
                                 }
                                 info!(path = %config_path.display(), "Saved updated settings to bifrost.toml");
                                 if wfd_changed {
-                                    let _ = ui_action_tx.send(UiAction::SetWifiDirectEnabled(cfg.wifi_direct_enabled));
+                                    let _ = ui_action_tx.send(UiAction::SetWifiDirectEnabled {
+                                        enabled: cfg.wifi_direct_enabled,
+                                        reply: None,
+                                    });
                                 }
                             }
                             Err(err) => {
@@ -762,7 +765,7 @@ async fn run_daemon(
                             }
                         }
                     }
-                    UiAction::SetWifiDirectEnabled(enabled) => {
+                    UiAction::SetWifiDirectEnabled { enabled, reply } => {
                         let wfd_ctrl = Arc::clone(&runtime.wifi_direct);
                         let dev_name = cfg.device_name.clone();
                         let psk = cfg.pairing_key.clone();
@@ -800,6 +803,10 @@ async fn run_daemon(
                             guard.config.wifi_direct_enabled = cfg.wifi_direct_enabled;
                             guard.wifi_direct = next_status.clone();
                             guard.notify_state_changed();
+                        }
+
+                        if let Some(tx) = reply {
+                            let _ = tx.send(next_status.clone());
                         }
 
                         // Broadcast Wi-Fi Direct credentials to any connected peers so they can

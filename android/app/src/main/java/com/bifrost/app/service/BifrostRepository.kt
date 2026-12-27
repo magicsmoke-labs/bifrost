@@ -330,10 +330,12 @@ object BifrostRepository {
             host = creds.host.trim().ifBlank { "192.168.137.1" },
         )
         _settings.value = _settings.value.copy(wifiDirect = cleaned)
+        flushDebugE2eStateIfDebug()
     }
 
     fun updateWifiDirectState(state: WifiDirectLinkState) {
         _wifiDirectState.value = state
+        flushDebugE2eStateIfDebug()
     }
 
     suspend fun saveClipboardModePreference(context: Context, pref: ClipboardModePreference) {
@@ -542,6 +544,23 @@ object BifrostRepository {
             )
         }
 
+        val wfdSaved = _settings.value.wifiDirect
+        val wfdSavedJson = if (wfdSaved != null) {
+            JSONObject()
+                .put("ssid", wfdSaved.ssid)
+                .put("host", wfdSaved.host)
+                .put("port", wfdSaved.port)
+        } else {
+            JSONObject.NULL
+        }
+        val wfdStateStr = when (val st = _wifiDirectState.value) {
+            WifiDirectLinkState.Off -> "off"
+            is WifiDirectLinkState.Connecting -> "connecting:${st.ssid}"
+            is WifiDirectLinkState.Connected -> "connected:${st.endpointUrl}"
+            is WifiDirectLinkState.HostingGroup -> "hosting:${st.ssid}"
+            is WifiDirectLinkState.Error -> "error:${st.message}"
+        }
+
         return JSONObject()
             .put("device_id", _settings.value.deviceId)
             .put("connection_state", connStateStr)
@@ -554,6 +573,8 @@ object BifrostRepository {
             .put("received_files", filesArr)
             .put("ring_active", _ringActive.value)
             .put("last_opened_url", _lastOpenedUrl.value ?: JSONObject.NULL)
+            .put("wifi_direct_saved", wfdSavedJson)
+            .put("wifi_direct_state", wfdStateStr)
     }
 
     private fun parseEndpointsJson(raw: String?): List<String> {

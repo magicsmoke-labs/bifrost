@@ -552,7 +552,9 @@ class BifrostForegroundService : LifecycleService() {
 
                 override fun onDirectNetworkReady(network: android.net.Network, endpointUrl: String) {
                     wsClient.setWifiDirectLink(network, endpointUrl)
-                    scheduleConnect(forceReconnect = false)
+                    // Force an immediate reconnect so any stalled LAN dial or backoff sleep
+                    // switches over to the bound Wi-Fi Direct link right away.
+                    scheduleConnect(forceReconnect = true)
                 }
 
                 override fun onDirectNetworkLost() {

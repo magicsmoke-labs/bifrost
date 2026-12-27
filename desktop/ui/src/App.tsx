@@ -164,12 +164,22 @@ export function App() {
             syncPaused={snapshot.sync_paused}
             wifiDirect={snapshot.wifi_direct}
             onToggleWifiDirect={async (enabled) => {
-              await api.setWifiDirectEnabled(enabled);
-              await refreshSnapshot();
-              pushToast(
-                "info",
-                enabled ? "Starting Wi-Fi Direct direct link..." : "Stopping Wi-Fi Direct..."
-              );
+              try {
+                const st = await api.setWifiDirectEnabled(enabled);
+                await refreshSnapshot();
+                if (st?.error) {
+                  pushToast("error", st.error);
+                } else {
+                  pushToast(
+                    "success",
+                    st?.active
+                      ? `Wi-Fi Direct active (${st.ssid ?? "Direct P2P"})`
+                      : "Wi-Fi Direct stopped"
+                  );
+                }
+              } catch (err) {
+                pushToast("error", String(err));
+              }
             }}
             onCopyLocalText={async (text, label) => {
               await api.copyTextLocal(text);
