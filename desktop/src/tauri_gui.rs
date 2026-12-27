@@ -1,5 +1,5 @@
 use crate::config::{generate_pairing_key, DesktopConfig, APP_VERSION};
-use crate::platform::{pick_file_dialog, validate_web_url};
+use crate::platform::{pick_file_dialog, validate_web_url, WifiDirectStatus};
 use crate::state::{
     ActiveCallState, AppSharedState, CameraSessionState, ClipboardHistoryItem,
     MirroredNotification, RemoteMediaState, ScreenSessionState, SharedState, TransferDirection,
@@ -10,7 +10,7 @@ use bifrost_core::clipboard::ClipboardMime;
 use bifrost_core::mesh::PeerInfo;
 use bifrost_core::protocol::{
     enumerate_local_pairing_urls, PacketPayload, PlatformKind, QrPairingPayload, TransportKind,
-    DEFAULT_PORT, PROTOCOL_VERSION,
+    WifiDirectCredentials, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use qrcode::{Color as QrColor, QrCode};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,7 @@ impl From<&PeerInfo> for PeerDto {
             clipboard_mode: p.clipboard_mode.clone(),
             sync_paused: p.sync_paused,
             transport_kind: match p.transport_kind {
+                TransportKind::WifiDirect => "wifi_direct",
                 TransportKind::Lan => "lan",
                 TransportKind::Tailscale => "tailscale",
                 TransportKind::Wan => "wan",
@@ -304,6 +305,8 @@ pub struct DesktopSettingsDto {
     pub autostart: bool,
     pub enable_notifications: bool,
     pub enable_tray: bool,
+    #[serde(default)]
+    pub wifi_direct_enabled: bool,
 }
 
 impl From<&DesktopConfig> for DesktopSettingsDto {
@@ -320,6 +323,7 @@ impl From<&DesktopConfig> for DesktopSettingsDto {
             autostart: cfg.autostart,
             enable_notifications: cfg.enable_notifications,
             enable_tray: cfg.enable_tray,
+            wifi_direct_enabled: cfg.wifi_direct_enabled,
         }
     }
 }
@@ -349,6 +353,7 @@ impl DesktopSettingsDto {
             autostart: self.autostart,
             enable_notifications: self.enable_notifications,
             enable_tray: self.enable_tray,
+            wifi_direct_enabled: self.wifi_direct_enabled,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
@@ -376,6 +381,7 @@ pub struct DashboardSnapshotDto {
     pub remote_media: Option<RemoteMediaDto>,
     pub screen_session: Option<ScreenSessionDto>,
     pub camera_session: Option<CameraSessionDto>,
+    pub wifi_direct: WifiDirectStatus,
     pub pairing: PairingInfoDto,
     pub settings: DesktopSettingsDto,
 }
@@ -414,19 +420,42 @@ pub fn render_qr_svg(uri: &str) -> String {
     )
 }
 
-pub fn build_pairing_info(cfg: &DesktopConfig, listen_addr: Option<&str>) -> PairingInfoDto {
+pub fn build_pairing_info(
+    cfg: &DesktopConfig,
+    listen_addr: Option<&str>,
+    wifi_direct: Option<&WifiDirectStatus>,
+) -> PairingInfoDto {
     let port = listen_addr
         .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
         .map(|a| a.port())
         .or_else(|| cfg.parsed_listen_addr().ok().flatten().map(|a| a.port()))
         .unwrap_or(DEFAULT_PORT);
-    let pairing_urls = enumerate_local_pairing_urls(port);
+    let mut pairing_urls = enumerate_local_pairing_urls(port);
+    let wifi_direct_creds = wifi_direct.and_then(|wfd| {
+        if !wfd.active {
+            return None;
+        }
+        let ssid = wfd.ssid.clone()?;
+        let passphrase = wfd.passphrase.clone()?;
+        let host = wfd.host_ip.clone()?;
+        let wfd_url = WifiDirectStatus::build_endpoint_url(&host, wfd.port);
+        if !pairing_urls.contains(&wfd_url) {
+            pairing_urls.insert(0, wfd_url);
+        }
+        Some(WifiDirectCredentials {
+            ssid,
+            passphrase,
+            host,
+            port: wfd.port,
+        })
+    });
     let payload = QrPairingPayload {
         v: PROTOCOL_VERSION,
         id: cfg.device_id.clone(),
         name: cfg.device_name.clone(),
         psk: cfg.pairing_key.clone(),
         urls: pairing_urls.clone(),
+        wifi_direct: wifi_direct_creds,
     };
     let pairing_uri = payload.encode_uri().unwrap_or_default();
     let qr_svg = render_qr_svg(&pairing_uri);
@@ -476,7 +505,12 @@ pub fn build_dashboard_snapshot(state: &AppSharedState) -> DashboardSnapshotDto 
         remote_media: state.remote_media.as_ref().map(RemoteMediaDto::from),
         screen_session: state.screen_session.as_ref().map(ScreenSessionDto::from),
         camera_session: state.camera_session.as_ref().map(CameraSessionDto::from),
-        pairing: build_pairing_info(&state.config, state.listen_addr.as_deref()),
+        wifi_direct: state.wifi_direct.clone(),
+        pairing: build_pairing_info(
+            &state.config,
+            state.listen_addr.as_deref(),
+            Some(&state.wifi_direct),
+        ),
         settings: DesktopSettingsDto::from(&state.config),
     }
 }
@@ -1057,14 +1091,25 @@ fn save_settings(
     bridge: State<'_, TauriBridgeState>,
 ) -> Result<PairingInfoDto, String> {
     let next_cfg = settings.to_desktop_config()?;
-    let listen_addr = bridge
+    let (listen_addr, wfd) = bridge
         .shared
         .lock()
         .ok()
-        .and_then(|g| g.listen_addr.clone());
-    let pairing = build_pairing_info(&next_cfg, listen_addr.as_deref());
+        .map(|g| (g.listen_addr.clone(), g.wifi_direct.clone()))
+        .unwrap_or_default();
+    let pairing = build_pairing_info(&next_cfg, listen_addr.as_deref(), Some(&wfd));
     let _ = bridge.action_tx.send(UiAction::SaveSettings(next_cfg));
     Ok(pairing)
+}
+
+#[tauri::command]
+fn set_wifi_direct_enabled(enabled: bool, bridge: State<'_, TauriBridgeState>) {
+    let _ = bridge.action_tx.send(UiAction::SetWifiDirectEnabled(enabled));
+}
+
+#[tauri::command]
+fn refresh_wifi_direct(bridge: State<'_, TauriBridgeState>) {
+    let _ = bridge.action_tx.send(UiAction::RefreshWifiDirect);
 }
 
 #[tauri::command]
@@ -1209,6 +1254,8 @@ pub fn run_gui(
             send_call_action,
             send_media_command,
             save_settings,
+            set_wifi_direct_enabled,
+            refresh_wifi_direct,
             generate_new_pairing_key,
             copy_text_local,
             close_to_tray,

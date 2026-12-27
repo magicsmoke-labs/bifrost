@@ -115,13 +115,19 @@ export function SettingsQrView({
             <div className="flex flex-wrap gap-1.5">
               {pairing.pairing_urls.map((u) => {
                 const isTs = u.includes("100.");
+                const isWfd =
+                  u.includes("192.168.137.") ||
+                  u.includes("192.168.49.") ||
+                  u.includes("192.168.173.");
                 return (
                   <span
                     key={u}
                     className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
-                      isTs
-                        ? "border-purple-500/25 bg-purple-500/15 text-purple-200"
-                        : "border-emerald-500/25 bg-emerald-500/15 text-emerald-200"
+                      isWfd
+                        ? "border-cyan-400/35 bg-cyan-500/15 text-cyan-200"
+                        : isTs
+                          ? "border-purple-500/25 bg-purple-500/15 text-purple-200"
+                          : "border-emerald-500/25 bg-emerald-500/15 text-emerald-200"
                     }`}
                   >
                     {u}
@@ -283,7 +289,7 @@ export function SettingsQrView({
           />
         </label>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           <label className="flex cursor-pointer items-center gap-2.5 glass-inset rounded-xl px-3 py-2.5 text-xs text-slate-200">
             <input
               type="checkbox"
@@ -312,6 +318,17 @@ export function SettingsQrView({
               className="h-3.5 w-3.5 accent-blue-500"
             />
             System tray icon
+          </label>
+          <label className="flex cursor-pointer items-center gap-2.5 glass-inset rounded-xl px-3 py-2.5 text-xs text-slate-200">
+            <input
+              type="checkbox"
+              checked={draft.wifi_direct_enabled}
+              onChange={(e) =>
+                setDraft((p) => ({ ...p, wifi_direct_enabled: e.target.checked }))
+              }
+              className="h-3.5 w-3.5 accent-cyan-400"
+            />
+            Auto-start Wi-Fi Direct
           </label>
         </div>
 

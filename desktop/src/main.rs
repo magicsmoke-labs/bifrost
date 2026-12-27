@@ -10,7 +10,7 @@ mod tauri_gui;
 use anyhow::{Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
 use bifrost_core::mesh::{MeshEvent, MeshNode, MeshNodeConfig, MeshNodeHandle};
-use bifrost_core::protocol::{PacketPayload, PlatformKind};
+use bifrost_core::protocol::{PacketPayload, PlatformKind, DEFAULT_PORT};
 use config::{
     generate_pairing_key, help_text, init_config_file, load_config, parse_env_args, CliAction,
     APP_NAME, APP_VERSION,
@@ -267,6 +267,38 @@ async fn run_daemon(
         info!(addr = %bound, "Bifrost mesh Hub/Relay listening");
         if let Ok(mut guard) = shared.lock() {
             guard.listen_addr = Some(bound.to_string());
+        }
+    }
+
+    let listen_port = mesh
+        .local_listen_addr()
+        .map(|a| a.port())
+        .or_else(|| cfg.parsed_listen_addr().ok().flatten().map(|a| a.port()))
+        .unwrap_or(DEFAULT_PORT);
+
+    // Initialize Wi-Fi Direct status (and auto-start if configured in bifrost.toml).
+    {
+        let wfd_ctrl = Arc::clone(&runtime.wifi_direct);
+        let initial_status = if cfg.wifi_direct_enabled {
+            let name = cfg.device_name.clone();
+            let key = cfg.pairing_key.clone();
+            match tokio::task::spawn_blocking(move || wfd_ctrl.start(&name, &key, listen_port)).await
+            {
+                Ok(Ok(st)) => st,
+                Ok(Err(err)) => {
+                    warn!(error = %err, "Auto-start Wi-Fi Direct failed");
+                    let mut st = runtime.wifi_direct.status();
+                    st.error = Some(err.to_string());
+                    st
+                }
+                Err(_) => runtime.wifi_direct.status(),
+            }
+        } else {
+            runtime.wifi_direct.status()
+        };
+        if let Ok(mut guard) = shared.lock() {
+            guard.wifi_direct = initial_status;
+            guard.notify_state_changed();
         }
     }
 
@@ -711,6 +743,7 @@ async fn run_daemon(
                             .await;
                     }
                     UiAction::SaveSettings(new_cfg) => {
+                        let wfd_changed = new_cfg.wifi_direct_enabled != cfg.wifi_direct_enabled;
                         match new_cfg.save_to_path(&config_path) {
                             Ok(()) => {
                                 mesh.set_max_clipboard_bytes(new_cfg.max_clipboard_bytes()).await;
@@ -720,9 +753,76 @@ async fn run_daemon(
                                     guard.notify_state_changed();
                                 }
                                 info!(path = %config_path.display(), "Saved updated settings to bifrost.toml");
+                                if wfd_changed {
+                                    let _ = ui_action_tx.send(UiAction::SetWifiDirectEnabled(cfg.wifi_direct_enabled));
+                                }
                             }
                             Err(err) => {
                                 warn!(error = %err, "Failed to save settings");
+                            }
+                        }
+                    }
+                    UiAction::SetWifiDirectEnabled(enabled) => {
+                        let wfd_ctrl = Arc::clone(&runtime.wifi_direct);
+                        let dev_name = cfg.device_name.clone();
+                        let psk = cfg.pairing_key.clone();
+                        let status_res = tokio::task::spawn_blocking(move || {
+                            if enabled {
+                                wfd_ctrl.start(&dev_name, &psk, listen_port)
+                            } else {
+                                Ok(wfd_ctrl.stop())
+                            }
+                        })
+                        .await;
+
+                        let next_status = match status_res {
+                            Ok(Ok(st)) => {
+                                if cfg.wifi_direct_enabled != st.active {
+                                    cfg.wifi_direct_enabled = st.active;
+                                    let _ = cfg.save_to_path(&config_path);
+                                }
+                                st
+                            }
+                            Ok(Err(err)) => {
+                                warn!(error = %err, "Failed to toggle Wi-Fi Direct");
+                                let mut st = runtime.wifi_direct.status();
+                                st.active = false;
+                                st.error = Some(err.to_string());
+                                st
+                            }
+                            Err(join_err) => {
+                                warn!(error = %join_err, "Wi-Fi Direct task panicked");
+                                runtime.wifi_direct.status()
+                            }
+                        };
+
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.config.wifi_direct_enabled = cfg.wifi_direct_enabled;
+                            guard.wifi_direct = next_status.clone();
+                            guard.notify_state_changed();
+                        }
+
+                        // Broadcast Wi-Fi Direct credentials to any connected peers so they can
+                        // cache them for offline use or upgrade immediately from Tailscale -> Wi-Fi Direct.
+                        let _ = mesh
+                            .send_payload(
+                                None,
+                                PacketPayload::WifiDirectOffer {
+                                    active: next_status.active,
+                                    ssid: next_status.ssid.clone().unwrap_or_default(),
+                                    passphrase: next_status.passphrase.clone().unwrap_or_default(),
+                                    host: next_status.host_ip.clone().unwrap_or_default(),
+                                    port: next_status.port,
+                                },
+                            )
+                            .await;
+                    }
+                    UiAction::RefreshWifiDirect => {
+                        let wfd_ctrl = Arc::clone(&runtime.wifi_direct);
+                        if let Ok(st) = tokio::task::spawn_blocking(move || wfd_ctrl.status()).await {
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.wifi_direct = st;
+                                guard.notify_state_changed();
                             }
                         }
                     }
@@ -739,6 +839,26 @@ async fn run_daemon(
                         MeshEvent::PeerConnected { device_id, .. } => {
                             info!(peer = %device_id, "Peer connected");
                             refresh_tray_and_state(&mesh, &cfg.device_name, &runtime.tray_updater, &shared).await;
+                            // Share active Wi-Fi Direct credentials with the newly connected peer.
+                            let active_wfd = shared
+                                .lock()
+                                .ok()
+                                .map(|g| g.wifi_direct.clone())
+                                .filter(|w| w.active);
+                            if let Some(wfd) = active_wfd {
+                                let _ = mesh
+                                    .send_payload(
+                                        Some(device_id),
+                                        PacketPayload::WifiDirectOffer {
+                                            active: true,
+                                            ssid: wfd.ssid.unwrap_or_default(),
+                                            passphrase: wfd.passphrase.unwrap_or_default(),
+                                            host: wfd.host_ip.unwrap_or_default(),
+                                            port: wfd.port,
+                                        },
+                                    )
+                                    .await;
+                            }
                         }
                         MeshEvent::PeerPresenceUpdated(peer) => {
                             debug!(
@@ -1119,6 +1239,23 @@ async fn run_daemon(
                                     warn!(error = %err, url = %url, "Rejected or failed to open URL");
                                 }
                             }
+                        }
+                        MeshEvent::WifiDirectOfferReceived {
+                            from_device_id,
+                            active,
+                            ssid,
+                            host,
+                            port,
+                            ..
+                        } => {
+                            info!(
+                                from = %from_device_id,
+                                active,
+                                ssid = %ssid,
+                                host = %host,
+                                port,
+                                "Peer advertised Wi-Fi Direct direct link"
+                            );
                         }
                     },
                     Err(RecvError::Lagged(skipped)) => {

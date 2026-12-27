@@ -1,14 +1,16 @@
 use crate::platform::{
-    cf_dib_to_png, compute_png_rgba_alias_hash, format_peer_menu_label, make_winrt_toast_tag,
-    png_to_cf_dib, xml_escape, BatteryStatus, ClipboardWriter, LocalClipboardEvent,
-    MediaController, MediaStateSnapshot, NotificationService, PlatformRuntime, RingController,
-    TrayCommand, TraySnapshot,
+    cf_dib_to_png, compute_png_rgba_alias_hash, derive_wifi_direct_credentials,
+    format_peer_menu_label, make_winrt_toast_tag, png_to_cf_dib, xml_escape, BatteryStatus,
+    ClipboardWriter, LocalClipboardEvent, MediaController, MediaStateSnapshot,
+    NotificationService, PlatformRuntime, RingController, TrayCommand, TraySnapshot,
+    WifiDirectController, WifiDirectStatus,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
-use bifrost_core::protocol::MAX_CLIPBOARD_BYTES;
+use bifrost_core::protocol::{DEFAULT_PORT, MAX_CLIPBOARD_BYTES};
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::net::Ipv4Addr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -20,11 +22,20 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
+use windows::Devices::WiFiDirect::{
+    WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
+    WiFiDirectAdvertisementPublisherStatus, WiFiDirectAdvertisementPublisherStatusChangedEventArgs,
+    WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
+    WiFiDirectError,
+};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Networking::Connectivity::NetworkInformation;
+use windows::Networking::HostNameType;
+use windows::Security::Credentials::PasswordCredential;
 use windows::UI::Notifications::{
     ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
 };
@@ -1132,6 +1143,302 @@ fn read_windows_battery() -> BatteryStatus {
     }
 }
 
+fn detect_windows_wifi_direct_ipv4() -> Option<String> {
+    let host_names = NetworkInformation::GetHostNames().ok()?;
+    let mut fallback_p2p: Option<String> = None;
+    for host in host_names {
+        if host.Type().ok() != Some(HostNameType::Ipv4) {
+            continue;
+        }
+        let Ok(name) = host.CanonicalName() else {
+            continue;
+        };
+        let ip_str = name.to_string();
+        let Ok(v4) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let [a, b, c, _] = v4.octets();
+        if a == 192 && b == 168 && c == 137 {
+            return Some(ip_str);
+        }
+        if a == 192 && b == 168 && matches!(c, 173 | 49) {
+            fallback_p2p = Some(ip_str);
+        }
+    }
+    fallback_p2p
+}
+
+struct WindowsWifiDirectInner {
+    publisher: Option<WiFiDirectAdvertisementPublisher>,
+    listener: Option<WiFiDirectConnectionListener>,
+    connected_devices: Arc<Mutex<Vec<WiFiDirectDevice>>>,
+    status: WifiDirectStatus,
+}
+
+struct WindowsWifiDirectController {
+    inner: Mutex<WindowsWifiDirectInner>,
+}
+
+impl WindowsWifiDirectController {
+    fn new() -> Self {
+        let supported = WiFiDirectAdvertisementPublisher::new().is_ok();
+        let status = WifiDirectStatus {
+            supported,
+            active: false,
+            ssid: None,
+            passphrase: None,
+            host_ip: None,
+            port: DEFAULT_PORT,
+            endpoint_url: None,
+            connected_clients: 0,
+            error: if supported {
+                None
+            } else {
+                Some("Wi-Fi Direct hardware/driver unavailable on this PC".to_string())
+            },
+        };
+        Self {
+            inner: Mutex::new(WindowsWifiDirectInner {
+                publisher: None,
+                listener: None,
+                connected_devices: Arc::new(Mutex::new(Vec::new())),
+                status,
+            }),
+        }
+    }
+
+    fn stop_locked(guard: &mut WindowsWifiDirectInner) {
+        if let Some(pub_ref) = guard.publisher.take() {
+            let _ = pub_ref.Stop();
+        }
+        guard.listener = None;
+        if let Ok(mut devs) = guard.connected_devices.lock() {
+            for dev in devs.drain(..) {
+                let _ = dev.Close();
+            }
+        }
+        guard.status.active = false;
+        guard.status.connected_clients = 0;
+        guard.status.endpoint_url = None;
+    }
+}
+
+impl WifiDirectController for WindowsWifiDirectController {
+    fn status(&self) -> WifiDirectStatus {
+        let Ok(mut guard) = self.inner.lock() else {
+            return WifiDirectStatus::default();
+        };
+        if guard.status.active {
+            if let Some(pub_ref) = &guard.publisher {
+                if let Ok(pub_status) = pub_ref.Status() {
+                    if pub_status == WiFiDirectAdvertisementPublisherStatus::Aborted
+                        || pub_status == WiFiDirectAdvertisementPublisherStatus::Stopped
+                    {
+                        guard.status.active = false;
+                        guard.status.endpoint_url = None;
+                    }
+                }
+            }
+            if guard.status.active {
+                let detected_ip = detect_windows_wifi_direct_ipv4()
+                    .or_else(|| guard.status.host_ip.clone())
+                    .unwrap_or_else(|| "192.168.137.1".to_string());
+                guard.status.host_ip = Some(detected_ip.clone());
+                guard.status.endpoint_url = Some(WifiDirectStatus::build_endpoint_url(
+                    &detected_ip,
+                    guard.status.port,
+                ));
+                let connected_count = guard
+                    .connected_devices
+                    .lock()
+                    .map(|devs| devs.len())
+                    .unwrap_or(0);
+                guard.status.connected_clients = connected_count;
+            }
+        }
+        guard.status.clone()
+    }
+
+    fn start(&self, device_name: &str, pairing_key: &str, port: u16) -> Result<WifiDirectStatus> {
+        let Ok(mut guard) = self.inner.lock() else {
+            bail!("Wi-Fi Direct controller mutex poisoned");
+        };
+
+        Self::stop_locked(&mut guard);
+
+        let publisher = WiFiDirectAdvertisementPublisher::new()
+            .context("Failed to create Windows WiFiDirectAdvertisementPublisher")?;
+        let adv = publisher
+            .Advertisement()
+            .context("Failed to access WiFiDirectAdvertisement")?;
+
+        let _ = adv.SetIsAutonomousGroupOwnerEnabled(true);
+        let _ = adv.SetListenStateDiscoverability(
+            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+        );
+
+        let legacy = adv
+            .LegacySettings()
+            .context("Failed to access WiFiDirectLegacySettings")?;
+        legacy
+            .SetIsEnabled(true)
+            .context("Failed to enable Wi-Fi Direct Legacy SoftAP mode")?;
+
+        let (desired_ssid, desired_pass) = derive_wifi_direct_credentials(device_name, pairing_key);
+        if let Err(err) = legacy.SetSsid(&HSTRING::from(&desired_ssid)) {
+            debug!(error = %err, ssid = %desired_ssid, "Driver rejected custom Wi-Fi Direct SSID; using Windows default");
+        }
+        if let Ok(cred) = PasswordCredential::new() {
+            if cred.SetPassword(&HSTRING::from(&desired_pass)).is_ok() {
+                if let Err(err) = legacy.SetPassphrase(&cred) {
+                    debug!(error = %err, "Driver rejected custom Wi-Fi Direct passphrase; using Windows default");
+                }
+            }
+        }
+
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        let last_error_cb = Arc::clone(&last_error);
+        let status_handler = TypedEventHandler::<
+            WiFiDirectAdvertisementPublisher,
+            WiFiDirectAdvertisementPublisherStatusChangedEventArgs,
+        >::new(move |_, args| {
+            if let Some(args) = args.as_ref() {
+                let st = args.Status().ok();
+                let err = args.Error().ok();
+                if st == Some(WiFiDirectAdvertisementPublisherStatus::Aborted) {
+                    let msg = match err {
+                        Some(WiFiDirectError::RadioNotAvailable) => {
+                            "Wi-Fi adapter is turned off or unavailable".to_string()
+                        }
+                        Some(WiFiDirectError::ResourceInUse) => {
+                            "Wi-Fi Direct radio is currently in use (disable Windows Mobile Hotspot first)".to_string()
+                        }
+                        other => format!("Wi-Fi Direct aborted ({other:?})"),
+                    };
+                    if let Ok(mut slot) = last_error_cb.lock() {
+                        *slot = Some(msg);
+                    }
+                }
+            }
+            Ok(())
+        });
+        let _ = publisher.StatusChanged(&status_handler);
+
+        // Also listen for native P2P connection requests alongside Legacy SoftAP.
+        let listener = WiFiDirectConnectionListener::new().ok();
+        if let Some(ref l) = listener {
+            let devs_ref = Arc::clone(&guard.connected_devices);
+            let conn_handler = TypedEventHandler::<
+                WiFiDirectConnectionListener,
+                WiFiDirectConnectionRequestedEventArgs,
+            >::new(move |_, args| {
+                if let Some(args) = args.as_ref() {
+                    if let Ok(req) = args.GetConnectionRequest() {
+                        if let Ok(dev_info) = req.DeviceInformation() {
+                            if let Ok(dev_id) = dev_info.Id() {
+                                let devs_bg = Arc::clone(&devs_ref);
+                                thread::spawn(move || {
+                                    if let Ok(op) = WiFiDirectDevice::FromIdAsync(&dev_id) {
+                                        if let Ok(wfd_dev) = op.get() {
+                                            info!(id = %dev_id, "Accepted native Wi-Fi Direct P2P peer");
+                                            if let Ok(mut list) = devs_bg.lock() {
+                                                list.push(wfd_dev);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            let _ = l.ConnectionRequested(&conn_handler);
+        }
+
+        publisher
+            .Start()
+            .context("Failed to start Windows Wi-Fi Direct Autonomous Group Owner")?;
+
+        // Wait briefly for the WinRT publisher to transition from Created -> Started/Aborted.
+        for _ in 0..20 {
+            match publisher.Status() {
+                Ok(WiFiDirectAdvertisementPublisherStatus::Started) => break,
+                Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => break,
+                _ => thread::sleep(Duration::from_millis(75)),
+            }
+        }
+
+        let pub_status = publisher
+            .Status()
+            .unwrap_or(WiFiDirectAdvertisementPublisherStatus::Aborted);
+        if pub_status != WiFiDirectAdvertisementPublisherStatus::Started {
+            let reason = last_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| {
+                    "Unable to start Wi-Fi Direct (ensure Wi-Fi is enabled and Windows Mobile Hotspot is off)".to_string()
+                });
+            let _ = publisher.Stop();
+            guard.status.active = false;
+            guard.status.error = Some(reason.clone());
+            bail!("{reason}");
+        }
+
+        let actual_ssid = legacy
+            .Ssid()
+            .map(|s| s.to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(desired_ssid);
+        let actual_pass = legacy
+            .Passphrase()
+            .and_then(|c| c.Password())
+            .map(|s| s.to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(desired_pass);
+
+        let host_ip = detect_windows_wifi_direct_ipv4()
+            .unwrap_or_else(|| "192.168.137.1".to_string());
+        let endpoint_url = WifiDirectStatus::build_endpoint_url(&host_ip, port);
+
+        info!(
+            ssid = %actual_ssid,
+            host_ip = %host_ip,
+            port,
+            "Windows Wi-Fi Direct Autonomous Group Owner started"
+        );
+
+        guard.publisher = Some(publisher);
+        guard.listener = listener;
+        guard.status = WifiDirectStatus {
+            supported: true,
+            active: true,
+            ssid: Some(actual_ssid),
+            passphrase: Some(actual_pass),
+            host_ip: Some(host_ip),
+            port,
+            endpoint_url: Some(endpoint_url),
+            connected_clients: 0,
+            error: None,
+        };
+
+        Ok(guard.status.clone())
+    }
+
+    fn stop(&self) -> WifiDirectStatus {
+        let Ok(mut guard) = self.inner.lock() else {
+            return WifiDirectStatus::default();
+        };
+        Self::stop_locked(&mut guard);
+        guard.status.error = None;
+        info!("Windows Wi-Fi Direct Autonomous Group Owner stopped");
+        guard.status.clone()
+    }
+}
+
 pub fn init_windows_platform(
     enable_tray: bool,
     _download_dir: PathBuf,
@@ -1199,9 +1506,12 @@ pub fn init_windows_platform(
     let media_controller: Arc<dyn MediaController> = Arc::new(WindowsMediaController);
     let ring_controller = Arc::new(RingController::new());
     let ring_shutdown = Arc::clone(&ring_controller);
+    let wifi_direct: Arc<dyn WifiDirectController> = Arc::new(WindowsWifiDirectController::new());
+    let wfd_shutdown = Arc::clone(&wifi_direct);
 
     let shutdown = Box::new(move || {
         ring_shutdown.stop();
+        let _ = wfd_shutdown.stop();
         let clip_h = clip_hwnd.load(Ordering::Acquire);
         if clip_h != 0 {
             unsafe {
@@ -1231,6 +1541,7 @@ pub fn init_windows_platform(
         read_battery,
         media_controller,
         ring_controller,
+        wifi_direct,
         shutdown,
     })
 }

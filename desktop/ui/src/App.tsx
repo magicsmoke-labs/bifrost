@@ -162,6 +162,19 @@ export function App() {
             peers={snapshot.peers}
             listenAddr={snapshot.listen_addr}
             syncPaused={snapshot.sync_paused}
+            wifiDirect={snapshot.wifi_direct}
+            onToggleWifiDirect={async (enabled) => {
+              await api.setWifiDirectEnabled(enabled);
+              await refreshSnapshot();
+              pushToast(
+                "info",
+                enabled ? "Starting Wi-Fi Direct direct link..." : "Stopping Wi-Fi Direct..."
+              );
+            }}
+            onCopyLocalText={async (text, label) => {
+              await api.copyTextLocal(text);
+              pushToast("success", `${label} copied`);
+            }}
             onOpenQrPairing={() => setActiveTab("settings")}
             onMirrorPeer={handleMirrorPeer}
             onCameraPeer={handleCameraPeer}

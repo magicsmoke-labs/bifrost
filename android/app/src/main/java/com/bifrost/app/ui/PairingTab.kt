@@ -100,11 +100,13 @@ fun PairingTab() {
                         deviceName = deviceName,
                         endpoints = endpoints.toList(),
                         pairingKey = pairingKey,
+                        wifiDirect = qr.wifiDirect,
                     )
                     BifrostForegroundService.reconnect(context)
+                    val wfdSuffix = if (qr.wifiDirect != null) " + Wi-Fi Direct" else ""
                     Toast.makeText(
                         context,
-                        "Paired with ${qr.name} (${qr.urls.size} endpoint(s))",
+                        "Paired with ${qr.name} (${qr.urls.size} endpoint(s)$wfdSuffix)",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -443,6 +445,8 @@ private fun classifyEndpointBadge(url: String): Pair<String, Color> {
     val host = url.substringAfter("://", url).substringBefore("/").substringBefore(":")
     return when {
         host.startsWith("100.") || host.endsWith(".ts.net") -> "TS" to Continuity.Violet
+        host.startsWith("192.168.137.") || host.startsWith("192.168.49.") || host.startsWith("192.168.173.") ->
+            "WFD" to Continuity.Teal
         host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.") ||
             host == "localhost" || host == "127.0.0.1" -> "LAN" to Continuity.Green
         else -> "WAN" to Continuity.Amber

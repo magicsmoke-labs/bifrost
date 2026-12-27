@@ -7,7 +7,19 @@ export type NavTab =
   | "settings";
 
 export type PlatformKind = "windows" | "linux" | "android";
-export type TransportKind = "lan" | "tailscale" | "wan" | "relay";
+export type TransportKind = "wifi_direct" | "lan" | "tailscale" | "wan" | "relay";
+
+export interface WifiDirectStatusDto {
+  supported: boolean;
+  active: boolean;
+  ssid: string | null;
+  passphrase: string | null;
+  host_ip: string | null;
+  port: number;
+  endpoint_url: string | null;
+  connected_clients: number;
+  error: string | null;
+}
 
 export interface PeerDto {
   device_id: string;
@@ -119,6 +131,7 @@ export interface DesktopSettingsDto {
   autostart: boolean;
   enable_notifications: boolean;
   enable_tray: boolean;
+  wifi_direct_enabled: boolean;
 }
 
 export interface DashboardSnapshotDto {
@@ -141,6 +154,7 @@ export interface DashboardSnapshotDto {
   remote_media: RemoteMediaDto | null;
   screen_session: ScreenSessionDto | null;
   camera_session: CameraSessionDto | null;
+  wifi_direct: WifiDirectStatusDto;
   pairing: PairingInfoDto;
   settings: DesktopSettingsDto;
 }

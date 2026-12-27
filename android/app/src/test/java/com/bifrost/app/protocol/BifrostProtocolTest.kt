@@ -173,9 +173,16 @@ class BifrostProtocolTest {
                 lastKnownLamportTs = 42L,
                 lastClipboardSha256 = null,
             ),
+            "wifi_direct_offer" to PacketPayload.WifiDirectOffer(
+                active = true,
+                ssid = "DIRECT-BF-Workstation",
+                passphrase = "bifrost-p2p-password",
+                host = "192.168.137.1",
+                port = 9477,
+            ),
         )
 
-        assertEquals(21, variants.size)
+        assertEquals(22, variants.size)
 
         variants.forEach { (expectedTag, payload) ->
             val env = PacketEnvelope.newBroadcast(
@@ -255,13 +262,24 @@ class BifrostProtocolTest {
             name = "Workstation",
             psk = "0123456789abcdef".repeat(4),
             urls = listOf(
+                "ws://192.168.137.1:9477/v1/bifrost",
                 "ws://192.168.1.42:9477/v1/bifrost",
                 "ws://100.64.0.12:9477/v1/bifrost",
+            ),
+            wifiDirect = WifiDirectCredentials(
+                ssid = "DIRECT-BF-Workstation",
+                passphrase = "bifrost-p2p-password",
+                host = "192.168.137.1",
+                port = 9477,
             ),
         )
 
         val json = payload.encodeJson()
         assertEquals(payload, QrPairingPayload.decodeStr(json))
+
+        // Backward-compat: decode JSON without wifi_direct field
+        val legacyJson = """{"v":2,"id":"dev-win-hub","name":"Workstation","psk":"abc","urls":["ws://192.168.1.42:9477/v1/bifrost"]}"""
+        assertEquals(null, QrPairingPayload.decodeStr(legacyJson).wifiDirect)
 
         val uri = payload.encodeUri()
         assertTrue(uri.startsWith("bifrost://pair?data="))
@@ -285,6 +303,10 @@ class BifrostProtocolTest {
 
     @Test
     fun classifyEndpointTransportMatchesSection1Spec() {
+        assertEquals(TransportKind.WIFI_DIRECT, classifyEndpointTransport("ws://192.168.137.1:9477/v1/bifrost"))
+        assertEquals(TransportKind.WIFI_DIRECT, classifyEndpointTransport("ws://192.168.49.1:9477/v1/bifrost"))
+        assertEquals(TransportKind.WIFI_DIRECT, classifyEndpointTransport("ws://192.168.173.1:9477/v1/bifrost"))
+
         assertEquals(TransportKind.LAN, classifyEndpointTransport("ws://192.168.1.42:9477/v1/bifrost"))
         assertEquals(TransportKind.LAN, classifyEndpointTransport("ws://10.0.0.5:9477/v1/bifrost"))
         assertEquals(TransportKind.LAN, classifyEndpointTransport("ws://172.16.4.1:9477/v1/bifrost"))

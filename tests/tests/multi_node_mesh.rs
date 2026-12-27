@@ -1862,9 +1862,16 @@ async fn test_v2_qr_pairing_and_transport_classification() {
         name: "Workstation".to_string(),
         psk: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
         urls: vec![
+            "ws://192.168.137.1:9477/v1/bifrost".to_string(),
             "ws://192.168.1.42:9477/v1/bifrost".to_string(),
             "ws://100.64.0.12:9477/v1/bifrost".to_string(),
         ],
+        wifi_direct: Some(bifrost_core::protocol::WifiDirectCredentials {
+            ssid: "DIRECT-BF-Workstation".to_string(),
+            passphrase: "bifrost-wfd-test-pass".to_string(),
+            host: "192.168.137.1".to_string(),
+            port: 9477,
+        }),
     };
 
     let json = payload.encode_json().expect("encode_json failed");

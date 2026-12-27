@@ -1,6 +1,8 @@
 package com.bifrost.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -74,6 +77,8 @@ import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ConnectionState
 import com.bifrost.app.service.PeerInfo
 import com.bifrost.app.service.TransferProgressState
+import com.bifrost.app.service.WifiDirectLinkState
+import com.bifrost.app.service.WifiDirectManager
 import com.bifrost.app.ui.theme.Continuity
 import com.bifrost.app.ui.theme.GlassCard
 import com.bifrost.app.ui.theme.GlassPill
@@ -96,6 +101,21 @@ fun MeshTab(
     val settings by BifrostRepository.settings.collectAsState()
     val logs by BifrostRepository.activityLog.collectAsState()
     val ringActive by BifrostRepository.ringActive.collectAsState()
+    val wifiDirectState by BifrostRepository.wifiDirectState.collectAsState()
+
+    val hostP2pPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { granted ->
+        if (granted.values.all { it }) {
+            BifrostForegroundService.hostWifiDirectGroup(context)
+        } else {
+            Toast.makeText(
+                context,
+                "Nearby Wi-Fi Devices permission is required to host a Wi-Fi Direct group",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
 
     var selectedTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     if (selectedTargetId != null && peers.none { it.deviceId == selectedTargetId }) {
@@ -247,7 +267,9 @@ fun MeshTab(
                             onClick = {
                                 if (serviceRunning) {
                                     BifrostForegroundService.stopService(context)
-                                } else if (settings.pairingKey.isBlank() || settings.endpoints.isEmpty()) {
+                                } else if (settings.pairingKey.isBlank() ||
+                                    (settings.endpoints.isEmpty() && settings.wifiDirect == null)
+                                ) {
                                     Toast.makeText(
                                         context,
                                         "Set an endpoint & pairing key in Pairing first",
@@ -334,6 +356,133 @@ fun MeshTab(
             }
         }
 
+        // Wi-Fi Direct (No-LAN Max Speed) Card
+        item(key = "wifiDirect") {
+            val savedWfd = settings.wifiDirect
+            val isActive = wifiDirectState is WifiDirectLinkState.Connected ||
+                wifiDirectState is WifiDirectLinkState.Connecting ||
+                wifiDirectState is WifiDirectLinkState.HostingGroup
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                borderColor = if (isActive) Continuity.Teal.copy(alpha = 0.35f) else Continuity.Hairline,
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(
+                            icon = Icons.Filled.WifiTethering,
+                            tint = if (isActive) Continuity.Teal else Continuity.TextSecondary,
+                            size = 42.dp,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Wi-Fi Direct",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                when (wifiDirectState) {
+                                    is WifiDirectLinkState.Connected ->
+                                        GlassPill(text = "DIRECT", tint = Continuity.Teal)
+                                    is WifiDirectLinkState.Connecting ->
+                                        GlassPill(text = "JOINING", tint = Continuity.Amber)
+                                    is WifiDirectLinkState.HostingGroup ->
+                                        GlassPill(text = "HOSTING 5G", tint = Continuity.Teal)
+                                    is WifiDirectLinkState.Error ->
+                                        GlassPill(text = "ERROR", tint = Continuity.Red)
+                                    WifiDirectLinkState.Off ->
+                                        GlassPill(text = "OFF", tint = Continuity.TextTertiary, filled = false)
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = when (val st = wifiDirectState) {
+                                    is WifiDirectLinkState.Connected ->
+                                        "Linked to ${st.ssid} (${st.hostIp}) • Max P2P speed"
+                                    is WifiDirectLinkState.Connecting ->
+                                        "Connecting to ${st.ssid}..."
+                                    is WifiDirectLinkState.HostingGroup ->
+                                        "SSID: ${st.ssid} · Pass: ${st.passphrase} · IP: ${st.groupOwnerIp}"
+                                    is WifiDirectLinkState.Error -> st.message
+                                    WifiDirectLinkState.Off ->
+                                        if (savedWfd != null) {
+                                            "Ready to join ${savedWfd.ssid} directly — no router/LAN needed."
+                                        } else {
+                                            "Enable Wi-Fi Direct on Desktop and scan its QR to pair offline."
+                                        }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (wifiDirectState is WifiDirectLinkState.Error) {
+                                    Continuity.Red
+                                } else {
+                                    Continuity.TextSecondary
+                                },
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    if (isActive) {
+                        OutlinedButton(
+                            onClick = { BifrostForegroundService.disconnectWifiDirect(context) },
+                            modifier = Modifier.fillMaxWidth().height(42.dp),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                        ) {
+                            Text("Disconnect Wi-Fi Direct", color = Continuity.TextPrimary)
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (settings.pairingKey.isBlank()) {
+                                        Toast.makeText(
+                                            context,
+                                            "Scan Desktop QR in Pairing tab first",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    } else {
+                                        BifrostForegroundService.connectWifiDirect(context)
+                                    }
+                                },
+                                enabled = savedWfd != null,
+                                modifier = Modifier.weight(1f).height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Continuity.Teal,
+                                    contentColor = Color(0xFF04131A),
+                                    disabledContainerColor = Continuity.GlassFill,
+                                    disabledContentColor = Continuity.TextTertiary,
+                                ),
+                            ) {
+                                Text("Connect Direct")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (WifiDirectManager.hasP2pPermissions(context)) {
+                                        BifrostForegroundService.hostWifiDirectGroup(context)
+                                    } else {
+                                        hostP2pPermLauncher.launch(WifiDirectManager.requiredPermissions())
+                                    }
+                                },
+                                modifier = Modifier.height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                            ) {
+                                Text("Host 5G", color = Continuity.TextPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Connected Peers
         item(key = "peersHeader") {
             SectionHeader("Connected Devices (${peers.size})")
@@ -373,7 +522,7 @@ fun MeshTab(
                         Column {
                             Text(text = "File Drop", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "Stream encrypted 64 KiB chunks to all devices or a specific peer.",
+                                text = "Stream encrypted 256 KiB chunks to all devices or a specific peer.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Continuity.TextSecondary,
                             )
@@ -561,8 +710,9 @@ private fun PeerCard(peer: PeerInfo, modifier: Modifier = Modifier) {
                 val transport = peer.transportKind?.wireName?.lowercase()
                 if (transport != null) {
                     GlassPill(
-                        text = transport.uppercase(),
+                        text = if (transport == "wifi_direct") "WI-FI DIRECT" else transport.uppercase(),
                         tint = when (transport) {
+                            "wifi_direct" -> Continuity.Teal
                             "lan" -> Continuity.Green
                             "tailscale" -> Continuity.Violet
                             "wan" -> Continuity.Amber

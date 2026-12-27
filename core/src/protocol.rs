@@ -16,8 +16,8 @@ pub const FRAME_KIND_CONTROL: u8 = 0x01;
 pub const FRAME_KIND_FILE_CHUNK: u8 = 0x02;
 pub const FRAME_KIND_SCREEN_FRAME: u8 = 0x03;
 pub const FRAME_KIND_CAMERA_FRAME: u8 = 0x04;
-pub const DEFAULT_CHUNK_SIZE: u32 = 65_536;
-pub const MAX_CHUNK_SIZE: u32 = 262_144;
+pub const DEFAULT_CHUNK_SIZE: u32 = 262_144;
+pub const MAX_CHUNK_SIZE: u32 = 1_048_576;
 pub const DEFAULT_MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -40,6 +40,7 @@ pub(crate) fn current_unix_ms() -> u64 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportKind {
+    WifiDirect,
     #[default]
     Lan,
     Tailscale,
@@ -50,6 +51,7 @@ pub enum TransportKind {
 impl TransportKind {
     pub fn as_str(&self) -> &'static str {
         match self {
+            TransportKind::WifiDirect => "wifi_direct",
             TransportKind::Lan => "lan",
             TransportKind::Tailscale => "tailscale",
             TransportKind::Wan => "wan",
@@ -59,6 +61,7 @@ impl TransportKind {
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s {
+            "wifi_direct" => Some(TransportKind::WifiDirect),
             "lan" => Some(TransportKind::Lan),
             "tailscale" => Some(TransportKind::Tailscale),
             "wan" => Some(TransportKind::Wan),
@@ -73,11 +76,18 @@ pub(crate) fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     a == 100 && (64..=127).contains(&b)
 }
 
+pub(crate) fn is_wifi_direct_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 192 && b == 168 && matches!(c, 49 | 137 | 173)
+}
+
 pub(crate) fn classify_ip_transport(ip: IpAddr) -> TransportKind {
     match ip {
         IpAddr::V4(v4) => {
             if is_tailscale_ipv4(v4) {
                 TransportKind::Tailscale
+            } else if is_wifi_direct_ipv4(v4) {
+                TransportKind::WifiDirect
             } else if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
                 TransportKind::Lan
             } else {
@@ -154,8 +164,10 @@ pub fn enumerate_local_pairing_urls(port: u16) -> Vec<String> {
         }
     };
 
-    // Probe default LAN / WAN / Tailscale routes via non-sending UDP connect().
+    // Probe default Wi-Fi Direct / LAN / WAN / Tailscale routes via non-sending UDP connect().
     let probe_targets = [
+        "192.168.137.2:80",
+        "192.168.49.2:80",
         "192.168.1.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
@@ -192,19 +204,23 @@ pub fn enumerate_local_pairing_urls(port: u16) -> Vec<String> {
         }
     }
 
+    let mut wifi_direct = Vec::new();
     let mut lan = Vec::new();
     let mut tailscale = Vec::new();
     let mut other = Vec::new();
 
     for ip in discovered {
         match classify_ip_transport(IpAddr::V4(ip)) {
+            TransportKind::WifiDirect => wifi_direct.push(ip),
             TransportKind::Lan => lan.push(ip),
             TransportKind::Tailscale => tailscale.push(ip),
             TransportKind::Wan | TransportKind::Relay => other.push(ip),
         }
     }
 
-    lan.into_iter()
+    wifi_direct
+        .into_iter()
+        .chain(lan)
         .chain(tailscale)
         .chain(other)
         .map(|ip| format!("ws://{ip}:{port}{WS_PATH}"))
@@ -454,6 +470,17 @@ pub enum PacketPayload {
         #[serde(default)]
         last_clipboard_sha256: Option<String>,
     },
+    WifiDirectOffer {
+        active: bool,
+        #[serde(default)]
+        ssid: String,
+        #[serde(default)]
+        passphrase: String,
+        #[serde(default)]
+        host: String,
+        #[serde(default)]
+        port: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,12 +647,22 @@ impl VideoStreamFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WifiDirectCredentials {
+    pub ssid: String,
+    pub passphrase: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QrPairingPayload {
     pub v: u32,
     pub id: String,
     pub name: String,
     pub psk: String,
     pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_direct: Option<WifiDirectCredentials>,
 }
 
 impl QrPairingPayload {
@@ -902,9 +939,19 @@ mod tests {
                     last_clipboard_sha256: None,
                 },
             ),
+            (
+                "wifi_direct_offer",
+                PacketPayload::WifiDirectOffer {
+                    active: true,
+                    ssid: "DIRECT-BF-Workstation".into(),
+                    passphrase: "bifrost-p2p-secret".into(),
+                    host: "192.168.137.1".into(),
+                    port: DEFAULT_PORT,
+                },
+            ),
         ];
 
-        assert_eq!(payloads.len(), 21);
+        assert_eq!(payloads.len(), 22);
         for (expected_tag, payload) in payloads {
             let env = PacketEnvelope::new_broadcast("dev-origin", 42, payload);
             assert!(Uuid::parse_str(&env.msg_id).is_ok());
@@ -1085,6 +1132,12 @@ mod tests {
                 "ws://192.168.1.42:9477/v1/bifrost".into(),
                 "ws://100.64.0.12:9477/v1/bifrost".into(),
             ],
+            wifi_direct: Some(WifiDirectCredentials {
+                ssid: "DIRECT-BF-Workstation".into(),
+                passphrase: "secret-passphrase".into(),
+                host: "192.168.137.1".into(),
+                port: DEFAULT_PORT,
+            }),
         };
 
         let json = payload.encode_json().unwrap();
@@ -1094,12 +1147,29 @@ mod tests {
         assert!(uri.starts_with("bifrost://pair?data="));
         assert_eq!(QrPairingPayload::decode_str(&uri).unwrap(), payload);
 
+        // Backward compatibility: v2 payloads without `wifi_direct` decode cleanly.
+        let legacy_json = r#"{"v":2,"id":"dev-win-hub","name":"Workstation","psk":"abc","urls":["ws://192.168.1.42:9477/v1/bifrost"]}"#;
+        let legacy = QrPairingPayload::decode_str(legacy_json).unwrap();
+        assert_eq!(legacy.wifi_direct, None);
+
         assert!(QrPairingPayload::decode_str("bifrost://pair").is_err());
         assert!(QrPairingPayload::decode_str("not-json").is_err());
     }
 
     #[test]
     fn classify_endpoint_transport_rules() {
+        assert_eq!(
+            classify_endpoint_transport("ws://192.168.137.1:9477/v1/bifrost"),
+            TransportKind::WifiDirect
+        );
+        assert_eq!(
+            classify_endpoint_transport("ws://192.168.49.1:9477/v1/bifrost"),
+            TransportKind::WifiDirect
+        );
+        assert_eq!(
+            classify_endpoint_transport("ws://192.168.173.1:9477/v1/bifrost"),
+            TransportKind::WifiDirect
+        );
         assert_eq!(
             classify_endpoint_transport("ws://192.168.1.42:9477/v1/bifrost"),
             TransportKind::Lan
@@ -1162,14 +1232,17 @@ mod tests {
             assert!(url.starts_with("ws://"));
             assert!(url.ends_with(":9477/v1/bifrost"));
         }
-        // Verify LAN URLs appear before Tailscale URLs if both are present.
-        let mut saw_non_lan = false;
+        // Verify Wi-Fi Direct / LAN URLs appear before Tailscale URLs if present.
+        let mut saw_non_local = false;
         for url in &urls {
             let kind = classify_endpoint_transport(url);
-            if kind == TransportKind::Lan {
-                assert!(!saw_non_lan, "LAN URL appeared after non-LAN URL: {urls:?}");
+            if matches!(kind, TransportKind::WifiDirect | TransportKind::Lan) {
+                assert!(
+                    !saw_non_local,
+                    "Local URL appeared after non-local URL: {urls:?}"
+                );
             } else {
-                saw_non_lan = true;
+                saw_non_local = true;
             }
         }
     }

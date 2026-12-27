@@ -1,4 +1,5 @@
 use crate::config::DesktopConfig;
+use crate::platform::WifiDirectStatus;
 use bifrost_core::clipboard::ClipboardMime;
 use bifrost_core::mesh::PeerInfo;
 use bifrost_core::protocol::{PacketPayload, VideoCodec};
@@ -171,6 +172,7 @@ pub struct AppSharedState {
     pub ring_active: bool,
     pub last_opened_url: Option<String>,
     pub status_banner: Option<String>,
+    pub wifi_direct: WifiDirectStatus,
 
     pub revision: u64,
     pub last_progress_repaint: Option<Instant>,
@@ -205,6 +207,7 @@ impl AppSharedState {
             ring_active: false,
             last_opened_url: None,
             status_banner: None,
+            wifi_direct: WifiDirectStatus::default(),
             revision: 0,
             last_progress_repaint: None,
             window_open: Arc::new(AtomicBool::new(false)),
@@ -571,5 +574,7 @@ pub enum UiAction {
         volume_percent: Option<u8>,
     },
     SaveSettings(DesktopConfig),
+    SetWifiDirectEnabled(bool),
+    RefreshWifiDirect,
     Quit,
 }

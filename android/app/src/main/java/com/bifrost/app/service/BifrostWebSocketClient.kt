@@ -85,10 +85,12 @@ class BifrostWebSocketClient(
         private const val HEARTBEAT_SCREEN_OFF_MS = 60_000L
         private const val PONG_TIMEOUT_MS = 15_000L
         private const val TAILSCALE_STAGGER_MS = 750L
+        private const val LAN_STAGGER_WHEN_WFD_MS = 250L
         private const val NETWORK_DEBOUNCE_MS = 1_500L
         private const val MAX_SEEN_MSG_IDS = 4_096
-        private const val MAX_SEND_QUEUE_BYTES = 4L * 1024L * 1024L
+        private const val MAX_SEND_QUEUE_BYTES = 8L * 1024L * 1024L
         private const val MAX_VIDEO_QUEUE_BYTES = 1L * 1024L * 1024L
+        private const val SOCKET_BUFFER_BYTES = 2 * 1024 * 1024
         private const val REPLAY_BUFFER_CAPACITY = 64
         private const val REPLAY_BUFFER_TTL_MS = 30_000L
     }
@@ -99,6 +101,8 @@ class BifrostWebSocketClient(
         private fun configure(s: Socket): Socket = s.apply {
             runCatching { keepAlive = true }
             runCatching { tcpNoDelay = true }
+            runCatching { sendBufferSize = SOCKET_BUFFER_BYTES }
+            runCatching { receiveBufferSize = SOCKET_BUFFER_BYTES }
         }
 
         override fun createSocket(): Socket = configure(delegate.createSocket())
@@ -138,14 +142,26 @@ class BifrostWebSocketClient(
         val sessionClosed: CompletableDeferred<Boolean>,
     )
 
-    private val okHttpClient = OkHttpClient.Builder()
-        .socketFactory(KeepAliveSocketFactory())
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build()
+    private val okHttpClient = buildHttpClient(SocketFactory.getDefault())
+
+    private fun buildHttpClient(socketFactory: SocketFactory): OkHttpClient =
+        OkHttpClient.Builder()
+            .socketFactory(KeepAliveSocketFactory(socketFactory))
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+
+    @Volatile
+    private var wifiDirectNetwork: Network? = null
+
+    @Volatile
+    private var wifiDirectEndpoint: String? = null
+
+    @Volatile
+    private var wifiDirectHttpClient: OkHttpClient? = null
 
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -241,6 +257,38 @@ class BifrostWebSocketClient(
         screenOn = isOn
     }
 
+    /**
+     * Binds or clears a live Android Wi-Fi Direct [Network] handle and direct WebSocket URL.
+     * When set, Bifrost immediately prioritizes the direct P2P link (even with zero LAN/cellular)
+     * and upgrades any existing slower Tailscale/LAN session onto Wi-Fi Direct.
+     */
+    fun setWifiDirectLink(network: Network?, endpointUrl: String?) {
+        val cleanUrl = endpointUrl?.trim()?.takeIf { it.isNotBlank() }
+        val changed = wifiDirectNetwork !== network || wifiDirectEndpoint != cleanUrl
+        wifiDirectNetwork = network
+        wifiDirectEndpoint = cleanUrl
+        wifiDirectHttpClient = if (network != null && cleanUrl != null) {
+            buildHttpClient(network.socketFactory)
+        } else {
+            null
+        }
+        networkAvailable.value = checkNetworkNow()
+        if (!changed) return
+
+        networkEpoch.incrementAndGet()
+        if (network != null && cleanUrl != null) {
+            Log.i(TAG, "Wi-Fi Direct link ready ($cleanUrl); switching transport to Wi-Fi Direct")
+            if (isConnected() && currentTransportKind != TransportKind.WIFI_DIRECT) {
+                forceDropConnection()
+            }
+        } else {
+            Log.i(TAG, "Wi-Fi Direct link cleared")
+            if (isConnected() && currentTransportKind == TransportKind.WIFI_DIRECT) {
+                forceDropConnection()
+            }
+        }
+    }
+
     fun isConnected(): Boolean = handshakeComplete && activeWebSocket != null && activeCipher != null
 
     fun reconnectCount(): Int = reconnectCounter.get()
@@ -264,7 +312,7 @@ class BifrostWebSocketClient(
                 return
             }
 
-            val hasConfig = ordered.isNotEmpty() && pairingKey.isNotBlank()
+            val hasConfig = (ordered.isNotEmpty() || wifiDirectEndpoint != null) && pairingKey.isNotBlank()
             stopLocked(emitDisconnected = !hasConfig)
             configuredEndpoints = ordered
             configuredPairingKey = pairingKey
@@ -291,7 +339,12 @@ class BifrostWebSocketClient(
 
                     val epochBefore = networkEpoch.get()
                     val sessionStartMs = System.currentTimeMillis()
-                    val session = raceAndConnect(ordered, pairingKey)
+                    val effectiveEndpoints = buildEffectiveEndpoints(ordered)
+                    if (effectiveEndpoints.isEmpty()) {
+                        delay(500L)
+                        continue
+                    }
+                    val session = raceAndConnect(effectiveEndpoints, pairingKey)
 
                     if (session != null) {
                         if (hasConnectedOnce.getAndSet(1) == 1) {
@@ -402,8 +455,8 @@ class BifrostWebSocketClient(
         if (!handshakeComplete) return false
 
         var waited = 0
-        while (initialWs.queueSize() > MAX_SEND_QUEUE_BYTES && waited < 200) {
-            delay(25L)
+        while (initialWs.queueSize() > MAX_SEND_QUEUE_BYTES && waited < 1000) {
+            delay(5L)
             waited++
             if (!handshakeComplete || activeWebSocket !== initialWs) return false
         }
@@ -475,22 +528,38 @@ class BifrostWebSocketClient(
         }
     }
 
+    private fun buildEffectiveEndpoints(configured: List<String>): List<String> {
+        val wfdUrl = wifiDirectEndpoint
+        return if (!wfdUrl.isNullOrBlank()) {
+            (listOf(wfdUrl) + configured).distinct()
+        } else {
+            configured
+        }
+    }
+
     private fun orderEndpointsLanFirst(endpoints: List<String>): List<String> {
         val clean = endpoints.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val wfd = clean.filter { classifyEndpointTransport(it) == TransportKind.WIFI_DIRECT }
         val lan = clean.filter { classifyEndpointTransport(it) == TransportKind.LAN }
         val tailscale = clean.filter { classifyEndpointTransport(it) == TransportKind.TAILSCALE }
         val other = clean.filter {
             val kind = classifyEndpointTransport(it)
-            kind != TransportKind.LAN && kind != TransportKind.TAILSCALE
+            kind != TransportKind.WIFI_DIRECT && kind != TransportKind.LAN && kind != TransportKind.TAILSCALE
         }
-        return lan + tailscale + other
+        return wfd + lan + tailscale + other
     }
 
     private suspend fun raceAndConnect(
         endpoints: List<String>,
         pairingKey: String,
     ): ActiveSession? {
-        val hasLan = endpoints.any { classifyEndpointTransport(it) == TransportKind.LAN }
+        val activeWfdUrl = wifiDirectEndpoint
+        val activeWfdClient = wifiDirectHttpClient
+        val hasWfd = activeWfdUrl != null && activeWfdClient != null
+        val hasFastLocal = hasWfd || endpoints.any {
+            val k = classifyEndpointTransport(it)
+            k == TransportKind.WIFI_DIRECT || k == TransportKind.LAN
+        }
         if (activeSocketGen == 0L) {
             callbacks.onConnectionStateChanged(ConnectionState.Connecting(endpoints.first()))
         }
@@ -503,11 +572,22 @@ class BifrostWebSocketClient(
         val socketsLock = Any()
 
         endpoints.forEach { endpoint ->
-            val transportKind = classifyEndpointTransport(endpoint)
-            val staggerMs = if (hasLan && transportKind != TransportKind.LAN) {
-                TAILSCALE_STAGGER_MS
+            val isBoundWfd = hasWfd && endpoint == activeWfdUrl
+            val transportKind = if (isBoundWfd) {
+                TransportKind.WIFI_DIRECT
             } else {
-                0L
+                classifyEndpointTransport(endpoint)
+            }
+            val staggerMs = when {
+                isBoundWfd -> 0L
+                hasWfd && transportKind == TransportKind.LAN -> LAN_STAGGER_WHEN_WFD_MS
+                hasFastLocal && transportKind != TransportKind.LAN && transportKind != TransportKind.WIFI_DIRECT -> TAILSCALE_STAGGER_MS
+                else -> 0L
+            }
+            val clientForAttempt = if (isBoundWfd && activeWfdClient != null) {
+                activeWfdClient
+            } else {
+                okHttpClient
             }
 
             val job = scope.launch(Dispatchers.IO) {
@@ -522,6 +602,7 @@ class BifrostWebSocketClient(
                 }
 
                 val candidate = attemptHandshake(
+                    client = clientForAttempt,
                     endpoint = endpoint,
                     pairingKey = pairingKey,
                     transportKind = transportKind,
@@ -587,6 +668,7 @@ class BifrostWebSocketClient(
     }
 
     private suspend fun attemptHandshake(
+        client: OkHttpClient,
         endpoint: String,
         pairingKey: String,
         transportKind: TransportKind,
@@ -843,7 +925,7 @@ class BifrostWebSocketClient(
             }
         }
 
-        val ws = okHttpClient.newWebSocket(request, listener)
+        val ws = client.newWebSocket(request, listener)
         onSocketCreated(ws)
 
         val hsResult = withTimeoutOrNull(BifrostConstants.HANDSHAKE_TIMEOUT_MS) {
@@ -1011,6 +1093,7 @@ class BifrostWebSocketClient(
     }
 
     private fun checkNetworkNow(): Boolean {
+        if (wifiDirectNetwork != null) return true
         return try {
             val net = connectivityManager.activeNetwork ?: return false
             val caps = connectivityManager.getNetworkCapabilities(net) ?: return false

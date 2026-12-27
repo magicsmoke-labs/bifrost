@@ -48,7 +48,7 @@ export function FileTransferView({
         <div>
           <h1 className="view-title">File Transfer</h1>
           <p className="view-subtitle">
-            Streamed 64 KiB chunked file drops with end-to-end AES-256-GCM &amp; SHA-256 verification.
+            Streamed 256 KiB chunked file drops with end-to-end AES-256-GCM &amp; SHA-256 verification.
           </p>
         </div>
         <button type="button" onClick={() => void onOpenDownloads()} className="btn-secondary">

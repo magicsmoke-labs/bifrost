@@ -6,6 +6,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.bifrost.app.BuildConfig
@@ -15,6 +16,7 @@ import com.bifrost.app.clipboard.xposed.LsposedStatus
 import com.bifrost.app.crypto.BifrostCrypto
 import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.protocol.TransportKind
+import com.bifrost.app.protocol.WifiDirectCredentials
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -107,6 +109,7 @@ data class BifrostSettings(
     val clipboardModePref: ClipboardModePreference = ClipboardModePreference.AUTO,
     val screenshotAutoSync: Boolean = true,
     val serviceEnabled: Boolean = false,
+    val wifiDirect: WifiDirectCredentials? = null,
 )
 
 object BifrostRepository {
@@ -117,6 +120,10 @@ object BifrostRepository {
     private val KEY_CLIPBOARD_MODE = stringPreferencesKey("clipboard_mode_pref")
     private val KEY_SCREENSHOT_AUTO_SYNC = booleanPreferencesKey("screenshot_auto_sync")
     private val KEY_SERVICE_ENABLED = booleanPreferencesKey("service_enabled")
+    private val KEY_WFD_SSID = stringPreferencesKey("wfd_ssid")
+    private val KEY_WFD_PASS = stringPreferencesKey("wfd_passphrase")
+    private val KEY_WFD_HOST = stringPreferencesKey("wfd_host")
+    private val KEY_WFD_PORT = intPreferencesKey("wfd_port")
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -155,6 +162,9 @@ object BifrostRepository {
 
     private val _lastOpenedUrl = MutableStateFlow<String?>(null)
     val lastOpenedUrl: StateFlow<String?> = _lastOpenedUrl.asStateFlow()
+
+    private val _wifiDirectState = MutableStateFlow<WifiDirectLinkState>(WifiDirectLinkState.Off)
+    val wifiDirectState: StateFlow<WifiDirectLinkState> = _wifiDirectState.asStateFlow()
 
     // E2E / Telemetry state fields (also persisted to files/e2e_state.json in BuildConfig.DEBUG)
     @Volatile
@@ -216,6 +226,20 @@ object BifrostRepository {
         val modePref = ClipboardModePreference.fromId(prefs[KEY_CLIPBOARD_MODE])
         val screenshotAutoSync = prefs[KEY_SCREENSHOT_AUTO_SYNC] ?: true
         val enabled = prefs[KEY_SERVICE_ENABLED] ?: false
+        val wfdSsid = prefs[KEY_WFD_SSID].orEmpty()
+        val wfdPass = prefs[KEY_WFD_PASS].orEmpty()
+        val wfdHost = prefs[KEY_WFD_HOST].orEmpty()
+        val wfdPort = prefs[KEY_WFD_PORT] ?: BifrostConstants.DEFAULT_PORT
+        val wifiDirect = if (wfdSsid.isNotBlank() && wfdPass.isNotBlank()) {
+            WifiDirectCredentials(
+                ssid = wfdSsid,
+                passphrase = wfdPass,
+                host = wfdHost.ifBlank { "192.168.137.1" },
+                port = wfdPort,
+            )
+        } else {
+            null
+        }
 
         val loaded = BifrostSettings(
             deviceId = deviceId,
@@ -225,6 +249,7 @@ object BifrostRepository {
             clipboardModePref = modePref,
             screenshotAutoSync = screenshotAutoSync,
             serviceEnabled = enabled,
+            wifiDirect = wifiDirect,
         )
         _settings.value = loaded
         return loaded
@@ -236,6 +261,7 @@ object BifrostRepository {
         endpoints: List<String>,
         pairingKey: String,
         explicitDeviceId: String? = null,
+        wifiDirect: WifiDirectCredentials? = null,
     ) {
         val appContext = context.applicationContext
         appContextRef = appContext
@@ -251,6 +277,22 @@ object BifrostRepository {
             prefs[KEY_DEVICE_NAME] = cleanName
             prefs[KEY_ENDPOINTS] = serializeEndpointsJson(cleanEndpoints)
             prefs[KEY_PAIRING_KEY] = cleanKey
+            if (wifiDirect != null && wifiDirect.ssid.isNotBlank() && wifiDirect.passphrase.isNotBlank()) {
+                prefs[KEY_WFD_SSID] = wifiDirect.ssid.trim()
+                prefs[KEY_WFD_PASS] = wifiDirect.passphrase.trim()
+                prefs[KEY_WFD_HOST] = wifiDirect.host.trim().ifBlank { "192.168.137.1" }
+                prefs[KEY_WFD_PORT] = wifiDirect.port
+            }
+        }
+
+        val nextWfd = if (wifiDirect != null && wifiDirect.ssid.isNotBlank() && wifiDirect.passphrase.isNotBlank()) {
+            wifiDirect.copy(
+                ssid = wifiDirect.ssid.trim(),
+                passphrase = wifiDirect.passphrase.trim(),
+                host = wifiDirect.host.trim().ifBlank { "192.168.137.1" },
+            )
+        } else {
+            _settings.value.wifiDirect
         }
 
         _settings.value = _settings.value.copy(
@@ -258,8 +300,40 @@ object BifrostRepository {
             deviceName = cleanName,
             endpoints = cleanEndpoints,
             pairingKey = cleanKey,
+            wifiDirect = nextWfd,
         )
         addLog("Saved pairing settings (${cleanEndpoints.size} endpoint(s))")
+    }
+
+    suspend fun saveWifiDirectCredentials(
+        context: Context,
+        creds: WifiDirectCredentials?,
+    ) {
+        val appContext = context.applicationContext
+        appContextRef = appContext
+        appContext.bifrostDataStore.edit { prefs ->
+            if (creds != null && creds.ssid.isNotBlank() && creds.passphrase.isNotBlank()) {
+                prefs[KEY_WFD_SSID] = creds.ssid.trim()
+                prefs[KEY_WFD_PASS] = creds.passphrase.trim()
+                prefs[KEY_WFD_HOST] = creds.host.trim().ifBlank { "192.168.137.1" }
+                prefs[KEY_WFD_PORT] = creds.port
+            } else {
+                prefs.remove(KEY_WFD_SSID)
+                prefs.remove(KEY_WFD_PASS)
+                prefs.remove(KEY_WFD_HOST)
+                prefs.remove(KEY_WFD_PORT)
+            }
+        }
+        val cleaned = creds?.takeIf { it.ssid.isNotBlank() && it.passphrase.isNotBlank() }?.copy(
+            ssid = creds.ssid.trim(),
+            passphrase = creds.passphrase.trim(),
+            host = creds.host.trim().ifBlank { "192.168.137.1" },
+        )
+        _settings.value = _settings.value.copy(wifiDirect = cleaned)
+    }
+
+    fun updateWifiDirectState(state: WifiDirectLinkState) {
+        _wifiDirectState.value = state
     }
 
     suspend fun saveClipboardModePreference(context: Context, pref: ClipboardModePreference) {

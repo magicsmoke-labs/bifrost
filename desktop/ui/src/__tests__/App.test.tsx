@@ -64,6 +64,7 @@ vi.mock("../lib/tauri", async (importOriginal) => {
       ],
     }),
     toggleSyncPause: vi.fn().mockResolvedValue(undefined),
+    setWifiDirectEnabled: vi.fn().mockResolvedValue(undefined),
     recopyClipboardItem: vi.fn().mockResolvedValue(undefined),
     replyNotification: vi.fn().mockResolvedValue(undefined),
     closeToTray: vi.fn().mockResolvedValue(undefined),
@@ -95,7 +96,7 @@ describe("Bifrost Desktop UI", () => {
     expect(screen.getByText("hello world")).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "3", ctrlKey: true });
-    expect(screen.getByText(/Streamed 64 KiB chunked file drops/i)).toBeInTheDocument();
+    expect(screen.getByText(/Streamed 256 KiB chunked file drops/i)).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "4", ctrlKey: true });
     expect(screen.getByText(/Screen Mirror & Remote Camera/i)).toBeInTheDocument();
@@ -137,5 +138,14 @@ describe("Bifrost Desktop UI", () => {
     fireEvent.click(screen.getByRole("button", { name: /File Transfer/i }));
     expect(screen.getByText("video.mp4")).toBeInTheDocument();
     expect(screen.getByText("18.4 MB/s")).toBeInTheDocument();
+  });
+
+  it("toggles Wi-Fi Direct direct link from Mesh Hub", async () => {
+    render(<App />);
+    const enableBtn = await screen.findByRole("button", { name: /Enable Wi-Fi Direct/i });
+    fireEvent.click(enableBtn);
+    await waitFor(() => {
+      expect(api.setWifiDirectEnabled).toHaveBeenCalledWith(true);
+    });
   });
 });

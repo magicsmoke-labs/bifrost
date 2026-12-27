@@ -21,8 +21,8 @@ object BifrostConstants {
     const val FRAME_KIND_SCREEN_FRAME: Byte = 0x03
     const val FRAME_KIND_CAMERA_FRAME: Byte = 0x04
 
-    const val DEFAULT_CHUNK_SIZE: Int = 65_536
-    const val MAX_CHUNK_SIZE: Int = 262_144
+    const val DEFAULT_CHUNK_SIZE: Int = 262_144
+    const val MAX_CHUNK_SIZE: Int = 1_048_576
     const val DEFAULT_MAX_CLIPBOARD_BYTES: Int = 16 * 1024 * 1024
     const val MAX_CLIPBOARD_BYTES: Int = 32 * 1024 * 1024
     const val MAX_FRAME_BYTES: Int = 32 * 1024 * 1024
@@ -48,6 +48,9 @@ val BifrostJson: Json = Json {
 
 @Serializable
 enum class TransportKind(val wireName: String) {
+    @SerialName("wifi_direct")
+    WIFI_DIRECT("wifi_direct"),
+
     @SerialName("lan")
     LAN("lan"),
 
@@ -63,8 +66,9 @@ enum class TransportKind(val wireName: String) {
 
 /**
  * Classifies an endpoint URL or bare host according to docs/PROTOCOL.md Section 1:
+ * - `192.168.49.0/24`, `192.168.137.0/24`, `192.168.173.0/24` -> `TransportKind.WIFI_DIRECT`
  * - `100.64.0.0/10` or `.ts.net` -> `TransportKind.TAILSCALE`
- * - Loopback (`127.0.0.0/8`, `::1`, `localhost`) or RFC1918 (`10/8`, `172.16/12`, `192.168/16`) -> `TransportKind.LAN`
+ * - Loopback (`127.0.0.0/8`, `::1`, `localhost`) or other RFC1918 (`10/8`, `172.16/12`, `192.168/16`) -> `TransportKind.LAN`
  * - Everything else -> `TransportKind.WAN`
  */
 fun classifyEndpointTransport(urlOrHost: String): TransportKind {
@@ -85,9 +89,10 @@ fun classifyEndpointTransport(urlOrHost: String): TransportKind {
     if (parts.size == 4) {
         val octets = parts.map { it.toIntOrNull() ?: return TransportKind.WAN }
         if (octets.any { it !in 0..255 }) return TransportKind.WAN
-        val (a, b, _, _) = octets
+        val (a, b, c, _) = octets
         return when {
             a == 100 && b in 64..127 -> TransportKind.TAILSCALE
+            a == 192 && b == 168 && (c == 49 || c == 137 || c == 173) -> TransportKind.WIFI_DIRECT
             a == 127 -> TransportKind.LAN
             a == 10 -> TransportKind.LAN
             a == 172 && b in 16..31 -> TransportKind.LAN
@@ -230,6 +235,14 @@ data class VideoStreamFrame(
     }
 }
 
+@Serializable
+data class WifiDirectCredentials(
+    val ssid: String,
+    val passphrase: String,
+    val host: String,
+    val port: Int = BifrostConstants.DEFAULT_PORT,
+)
+
 /**
  * QR Code Pairing Payload (docs/PROTOCOL.md Section 8).
  * Accepts both raw UTF-8 JSON and `bifrost://pair?data=<base64url_no_pad_json>`.
@@ -241,6 +254,7 @@ data class QrPairingPayload(
     val name: String,
     val psk: String,
     val urls: List<String>,
+    @SerialName("wifi_direct") val wifiDirect: WifiDirectCredentials? = null,
 ) {
     fun encodeJson(): String = BifrostJson.encodeToString(serializer(), this)
 
@@ -573,6 +587,17 @@ sealed interface PacketPayload {
     data class StateSyncRequest(
         @SerialName("last_known_lamport_ts") val lastKnownLamportTs: Long = 0L,
         @SerialName("last_clipboard_sha256") val lastClipboardSha256: String? = null,
+    ) : PacketPayload
+
+    // 22. wifi_direct_offer
+    @Serializable
+    @SerialName("wifi_direct_offer")
+    data class WifiDirectOffer(
+        val active: Boolean,
+        val ssid: String = "",
+        val passphrase: String = "",
+        val host: String = "",
+        val port: Int = BifrostConstants.DEFAULT_PORT,
     ) : PacketPayload
 }
 

@@ -53,7 +53,9 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 const OUTBOUND_QUEUE_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_VIDEO_FRAMES: usize = 2;
 const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-const PEER_OUTBOUND_CHANNEL_CAP: usize = 64;
+const PEER_OUTBOUND_CHANNEL_CAP: usize = 32;
+const TCP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const WRITER_MAX_COALESCE_FRAMES: usize = 8;
 const EVENT_CHANNEL_CAP: usize = 1024;
 const WS_PATH_V2: &str = "/v2/bifrost";
 
@@ -217,6 +219,14 @@ pub enum MeshEvent {
     OpenUrlRequested {
         from_device_id: String,
         url: String,
+    },
+    WifiDirectOfferReceived {
+        from_device_id: String,
+        active: bool,
+        ssid: String,
+        passphrase: String,
+        host: String,
+        port: u16,
     },
 }
 
@@ -526,6 +536,7 @@ fn should_buffer_when_offline(payload: &PacketPayload) -> bool {
             | PacketPayload::CallState { .. }
             | PacketPayload::RingDevice { .. }
             | PacketPayload::OpenUrl { .. }
+            | PacketPayload::WifiDirectOffer { .. }
     )
 }
 
@@ -551,10 +562,11 @@ fn send_video_frame_bounded(
 
 fn transport_priority(kind: TransportKind) -> u8 {
     match kind {
-        TransportKind::Lan => 0,
-        TransportKind::Tailscale => 1,
-        TransportKind::Wan => 2,
-        TransportKind::Relay => 3,
+        TransportKind::WifiDirect => 0,
+        TransportKind::Lan => 1,
+        TransportKind::Tailscale => 2,
+        TransportKind::Wan => 3,
+        TransportKind::Relay => 4,
     }
 }
 
@@ -1424,6 +1436,23 @@ impl MeshState {
                     }
                 }
             }
+            PacketPayload::WifiDirectOffer {
+                active,
+                ssid,
+                passphrase,
+                host,
+                port,
+            } => {
+                let _ = self.observe_lamport(env.lamport_ts).await;
+                let _ = self.event_tx.send(MeshEvent::WifiDirectOfferReceived {
+                    from_device_id: env.origin_id.clone(),
+                    active: *active,
+                    ssid: ssid.clone(),
+                    passphrase: passphrase.clone(),
+                    host: host.clone(),
+                    port: *port,
+                });
+            }
             PacketPayload::Ping { .. } | PacketPayload::Pong { .. } => {}
         }
 
@@ -1625,6 +1654,8 @@ impl MeshState {
 fn configure_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = SockRef::from(stream);
+    let _ = sock_ref.set_send_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+    let _ = sock_ref.set_recv_buffer_size(TCP_SOCKET_BUFFER_BYTES);
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -1667,6 +1698,7 @@ fn ws_config() -> WebSocketConfig {
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(MAX_FRAME_BYTES);
     cfg.max_frame_size = Some(MAX_FRAME_BYTES);
+    cfg.write_buffer_size = 512 * 1024;
     cfg
 }
 
@@ -1980,95 +2012,124 @@ where
     let video_pending_writer = Arc::clone(&video_pending);
 
     let writer_handle = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            match frame {
-                OutboundFrame::Control(body) => match sealer.seal_frame(FRAME_KIND_CONTROL, &body) {
-                    Ok(wire) => {
-                        if ws_sink.send(Message::Binary(wire)).await.is_err() {
+        let mut batch: Vec<OutboundFrame> = Vec::with_capacity(WRITER_MAX_COALESCE_FRAMES);
+        while let Some(first) = out_rx.recv().await {
+            batch.clear();
+            batch.push(first);
+            while batch.len() < WRITER_MAX_COALESCE_FRAMES {
+                match out_rx.try_recv() {
+                    Ok(next) => batch.push(next),
+                    Err(_) => break,
+                }
+            }
+
+            let mut should_break = false;
+            for frame in batch.drain(..) {
+                match frame {
+                    OutboundFrame::Control(body) => {
+                        match sealer.seal_frame(FRAME_KIND_CONTROL, &body) {
+                            Ok(wire) => {
+                                if ws_sink.feed(Message::Binary(wire)).await.is_err() {
+                                    should_break = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ws_sink
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION),
+                                        reason: Cow::Borrowed("tx encryption error"),
+                                    })))
+                                    .await;
+                                should_break = true;
+                                break;
+                            }
+                        }
+                    }
+                    OutboundFrame::FileChunk(body) => {
+                        match sealer.seal_frame(FRAME_KIND_FILE_CHUNK, &body) {
+                            Ok(wire) => {
+                                if ws_sink.feed(Message::Binary(wire)).await.is_err() {
+                                    should_break = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ws_sink
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION),
+                                        reason: Cow::Borrowed("tx chunk encryption error"),
+                                    })))
+                                    .await;
+                                should_break = true;
+                                break;
+                            }
+                        }
+                    }
+                    OutboundFrame::ScreenFrame(body) => {
+                        video_pending_writer.fetch_sub(1, Ordering::AcqRel);
+                        match sealer.seal_frame(FRAME_KIND_SCREEN_FRAME, &body) {
+                            Ok(wire) => {
+                                if ws_sink.feed(Message::Binary(wire)).await.is_err() {
+                                    should_break = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                should_break = true;
+                                break;
+                            }
+                        }
+                    }
+                    OutboundFrame::CameraFrame(body) => {
+                        video_pending_writer.fetch_sub(1, Ordering::AcqRel);
+                        match sealer.seal_frame(FRAME_KIND_CAMERA_FRAME, &body) {
+                            Ok(wire) => {
+                                if ws_sink.feed(Message::Binary(wire)).await.is_err() {
+                                    should_break = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                should_break = true;
+                                break;
+                            }
+                        }
+                    }
+                    OutboundFrame::WsPing(payload) => {
+                        if ws_sink.feed(Message::Ping(payload)).await.is_err() {
+                            should_break = true;
                             break;
                         }
                     }
-                    Err(_) => {
+                    OutboundFrame::WsPong(payload) => {
+                        if ws_sink.feed(Message::Pong(payload)).await.is_err() {
+                            should_break = true;
+                            break;
+                        }
+                    }
+                    OutboundFrame::Close(code, reason) => {
+                        let close_code = if code == 1000 {
+                            CloseCode::Normal
+                        } else if code == 1001 {
+                            CloseCode::Away
+                        } else {
+                            CloseCode::Library(code)
+                        };
                         let _ = ws_sink
                             .send(Message::Close(Some(CloseFrame {
-                                code: CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION),
-                                reason: Cow::Borrowed("tx encryption error"),
+                                code: close_code,
+                                reason: Cow::Owned(reason),
                             })))
                             .await;
-                        break;
-                    }
-                },
-                OutboundFrame::FileChunk(body) => {
-                    match sealer.seal_frame(FRAME_KIND_FILE_CHUNK, &body) {
-                        Ok(wire) => {
-                            if ws_sink.send(Message::Binary(wire)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = ws_sink
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: CloseCode::Library(CLOSE_CODE_PROTOCOL_VIOLATION),
-                                    reason: Cow::Borrowed("tx chunk encryption error"),
-                                })))
-                                .await;
-                            break;
-                        }
-                    }
-                }
-                OutboundFrame::ScreenFrame(body) => {
-                    video_pending_writer.fetch_sub(1, Ordering::AcqRel);
-                    match sealer.seal_frame(FRAME_KIND_SCREEN_FRAME, &body) {
-                        Ok(wire) => {
-                            if ws_sink.send(Message::Binary(wire)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            break;
-                        }
-                    }
-                }
-                OutboundFrame::CameraFrame(body) => {
-                    video_pending_writer.fetch_sub(1, Ordering::AcqRel);
-                    match sealer.seal_frame(FRAME_KIND_CAMERA_FRAME, &body) {
-                        Ok(wire) => {
-                            if ws_sink.send(Message::Binary(wire)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            break;
-                        }
-                    }
-                }
-                OutboundFrame::WsPing(payload) => {
-                    if ws_sink.send(Message::Ping(payload)).await.is_err() {
+                        let _ = ws_sink.flush().await;
+                        should_break = true;
                         break;
                     }
                 }
-                OutboundFrame::WsPong(payload) => {
-                    if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                OutboundFrame::Close(code, reason) => {
-                    let close_code = if code == 1000 {
-                        CloseCode::Normal
-                    } else if code == 1001 {
-                        CloseCode::Away
-                    } else {
-                        CloseCode::Library(code)
-                    };
-                    let _ = ws_sink
-                        .send(Message::Close(Some(CloseFrame {
-                            code: close_code,
-                            reason: Cow::Owned(reason),
-                        })))
-                        .await;
-                    let _ = ws_sink.flush().await;
-                    break;
-                }
+            }
+            if should_break || ws_sink.flush().await.is_err() {
+                break;
             }
         }
     });
@@ -2490,9 +2551,12 @@ impl MeshNode {
 
         let mut peer_urls = config.peer_urls.clone();
         peer_urls.sort_by_key(|u| transport_priority(classify_endpoint_transport(u)));
-        let has_lan_url = peer_urls
-            .iter()
-            .any(|u| classify_endpoint_transport(u) == TransportKind::Lan);
+        let has_fast_local_url = peer_urls.iter().any(|u| {
+            matches!(
+                classify_endpoint_transport(u),
+                TransportKind::WifiDirect | TransportKind::Lan
+            )
+        });
 
         let download_dir = config.download_dir.clone();
         let device_id = config.device_id.clone();
@@ -2535,7 +2599,7 @@ impl MeshNode {
         }
         for url in peer_urls {
             let kind = classify_endpoint_transport(&url);
-            let stagger = if has_lan_url && kind == TransportKind::Tailscale {
+            let stagger = if has_fast_local_url && kind == TransportKind::Tailscale {
                 TAILSCALE_STAGGER_DELAY
             } else {
                 Duration::ZERO

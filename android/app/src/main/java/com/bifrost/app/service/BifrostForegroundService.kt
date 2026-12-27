@@ -42,9 +42,11 @@ import com.bifrost.app.protocol.PacketEnvelope
 import com.bifrost.app.protocol.PacketPayload
 import com.bifrost.app.protocol.TransportKind
 import com.bifrost.app.protocol.VideoStreamFrame
+import com.bifrost.app.protocol.WifiDirectCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -86,6 +88,9 @@ class BifrostForegroundService : LifecycleService() {
         const val ACTION_PUSH_PNG = "com.bifrost.app.action.PUSH_PNG"
         const val ACTION_SEND_FILE = "com.bifrost.app.action.SEND_FILE"
         const val ACTION_STOP_RING = "com.bifrost.app.action.STOP_RING"
+        const val ACTION_CONNECT_WIFI_DIRECT = "com.bifrost.app.action.CONNECT_WIFI_DIRECT"
+        const val ACTION_HOST_WIFI_DIRECT = "com.bifrost.app.action.HOST_WIFI_DIRECT"
+        const val ACTION_DISCONNECT_WIFI_DIRECT = "com.bifrost.app.action.DISCONNECT_WIFI_DIRECT"
         const val ACTION_DEBUG_DROP_CONNECTION = "com.bifrost.app.action.DEBUG_DROP_CONNECTION"
         const val ACTION_DEBUG_SEND_LOCAL_FILE = "com.bifrost.app.action.DEBUG_SEND_LOCAL_FILE"
 
@@ -139,6 +144,42 @@ class BifrostForegroundService : LifecycleService() {
             } else {
                 val intent = Intent(context, BifrostForegroundService::class.java).apply {
                     action = ACTION_STOP_RING
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun connectWifiDirect(context: Context) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.connectWifiDirectFromSettings()
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_CONNECT_WIFI_DIRECT
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun hostWifiDirectGroup(context: Context) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.wifiDirectManager.startLocalP2pGroup()
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_HOST_WIFI_DIRECT
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun disconnectWifiDirect(context: Context) {
+            val svc = instanceRef?.get()
+            if (svc != null) {
+                svc.wifiDirectManager.disconnect()
+            } else {
+                val intent = Intent(context, BifrostForegroundService::class.java).apply {
+                    action = ACTION_DISCONNECT_WIFI_DIRECT
                 }
                 context.startService(intent)
             }
@@ -284,6 +325,7 @@ class BifrostForegroundService : LifecycleService() {
     private lateinit var screenMirrorStreamer: ScreenMirrorStreamer
     private lateinit var remoteInputInjector: RemoteInputInjector
     private lateinit var remoteCameraController: RemoteCameraController
+    private lateinit var wifiDirectManager: WifiDirectManager
 
     private class TransferNotifTracker(
         val startedAtMs: Long,
@@ -488,6 +530,37 @@ class BifrostForegroundService : LifecycleService() {
         )
         wsClient.setScreenOn(screenOn)
 
+        wifiDirectManager = WifiDirectManager(
+            context = applicationContext,
+            callbacks = object : WifiDirectManager.Callbacks {
+                override fun onStateChanged(state: WifiDirectLinkState) {
+                    BifrostRepository.updateWifiDirectState(state)
+                    when (state) {
+                        is WifiDirectLinkState.Connected -> {
+                            BifrostRepository.addLog("Wi-Fi Direct linked: ${state.ssid} (${state.hostIp})")
+                        }
+                        is WifiDirectLinkState.HostingGroup -> {
+                            BifrostRepository.addLog("Hosting 5 GHz Wi-Fi Direct: ${state.ssid}")
+                        }
+                        is WifiDirectLinkState.Error -> {
+                            BifrostRepository.addLog("Wi-Fi Direct: ${state.message}")
+                        }
+                        else -> Unit
+                    }
+                    updateForegroundNotification()
+                }
+
+                override fun onDirectNetworkReady(network: android.net.Network, endpointUrl: String) {
+                    wsClient.setWifiDirectLink(network, endpointUrl)
+                    scheduleConnect(forceReconnect = false)
+                }
+
+                override fun onDirectNetworkLost() {
+                    wsClient.setWifiDirectLink(null, null)
+                }
+            },
+        )
+
         registerScreenReceiver()
         if (screenOn) {
             registerBatteryReceiver()
@@ -568,6 +641,15 @@ class BifrostForegroundService : LifecycleService() {
             ACTION_STOP_RING -> {
                 stopRingAlert()
             }
+            ACTION_CONNECT_WIFI_DIRECT -> {
+                connectWifiDirectFromSettings()
+            }
+            ACTION_HOST_WIFI_DIRECT -> {
+                wifiDirectManager.startLocalP2pGroup()
+            }
+            ACTION_DISCONNECT_WIFI_DIRECT -> {
+                wifiDirectManager.disconnect()
+            }
             ACTION_DEBUG_DROP_CONNECTION -> {
                 wsClient.forceDropConnection()
             }
@@ -588,6 +670,7 @@ class BifrostForegroundService : LifecycleService() {
         remoteInputInjector.close()
         ringAlertManager.stopRinging()
         BifrostRepository.updateRingActive(false)
+        wifiDirectManager.disconnect()
         clipboardController?.stop()
         wsClient.stop()
         transferManager.cancelAll()
@@ -671,6 +754,27 @@ class BifrostForegroundService : LifecycleService() {
         ringAlertManager.stopRinging()
         BifrostRepository.updateRingActive(false)
         BifrostRepository.addLog("Stopped Find My Device ring")
+    }
+
+    private fun connectWifiDirectFromSettings() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val loaded = BifrostRepository.loadSettings(applicationContext)
+            val creds = loaded.wifiDirect
+            if (creds == null || creds.ssid.isBlank() || creds.passphrase.isBlank()) {
+                BifrostRepository.updateWifiDirectState(
+                    WifiDirectLinkState.Error(
+                        "No Wi-Fi Direct credentials saved yet. Enable Wi-Fi Direct on Desktop and scan its QR code."
+                    )
+                )
+                return@launch
+            }
+            wifiDirectManager.connectToDesktop(
+                ssid = creds.ssid,
+                passphrase = creds.passphrase,
+                fallbackHost = creds.host,
+                port = creds.port,
+            )
+        }
     }
 
     private fun sendPresenceUpdate() {
@@ -992,6 +1096,22 @@ class BifrostForegroundService : LifecycleService() {
                     wsClient.sendControlEnvelope(env, bufferOnDisconnect = false)
                 }
             }
+            is PacketPayload.WifiDirectOffer -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    if (payload.active && payload.ssid.isNotBlank() && payload.passphrase.isNotBlank()) {
+                        val creds = WifiDirectCredentials(
+                            ssid = payload.ssid,
+                            passphrase = payload.passphrase,
+                            host = payload.host.ifBlank { "192.168.137.1" },
+                            port = if (payload.port in 1..65535) payload.port else BifrostConstants.DEFAULT_PORT,
+                        )
+                        BifrostRepository.saveWifiDirectCredentials(applicationContext, creds)
+                        BifrostRepository.addLog("Received Wi-Fi Direct info from ${envelope.originId}: ${creds.ssid}")
+                    } else if (!payload.active) {
+                        BifrostRepository.addLog("Peer ${envelope.originId} stopped Wi-Fi Direct")
+                    }
+                }
+            }
             is PacketPayload.Pong,
             is PacketPayload.Ping,
             is PacketPayload.NotificationPost,
@@ -1169,7 +1289,7 @@ class BifrostForegroundService : LifecycleService() {
                 val fullDigest = MessageDigest.getInstance("SHA-256")
                 val buf = ByteArray(BifrostConstants.DEFAULT_CHUNK_SIZE)
                 var totalBytes = 0L
-                openStream()?.use { stream ->
+                openStream()?.let { BufferedInputStream(it, BifrostConstants.DEFAULT_CHUNK_SIZE) }?.use { stream ->
                     while (true) {
                         val read = stream.read(buf)
                         if (read <= 0) break
@@ -1238,7 +1358,7 @@ class BifrostForegroundService : LifecycleService() {
                 var chunkIndex = 0L
                 var sentBytes = 0L
                 if (totalBytes > 0L) {
-                    openStream()?.use { stream ->
+                    openStream()?.let { BufferedInputStream(it, BifrostConstants.DEFAULT_CHUNK_SIZE) }?.use { stream ->
                         while (true) {
                             val read = readFully(stream, buf)
                             if (read <= 0) break

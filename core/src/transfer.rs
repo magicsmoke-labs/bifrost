@@ -4,10 +4,11 @@ use crate::protocol::{FileChunkFrame, PacketPayload, MAX_CHUNK_SIZE};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
-const HASH_READ_BUFFER: usize = 65_536;
+const HASH_READ_BUFFER: usize = 262_144;
+const WRITE_BUFFER_CAPACITY: usize = 1024 * 1024;
 const MAX_FILENAME_CHARS: usize = 200;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -187,7 +188,7 @@ struct ActiveIncomingTransfer {
     origin_id: String,
     sanitized_name: String,
     part_path: PathBuf,
-    file: tokio::fs::File,
+    file: BufWriter<tokio::fs::File>,
     total_bytes: u64,
     chunk_size: u32,
     total_chunks: u32,
@@ -297,7 +298,10 @@ impl IncomingTransferManager {
         let part_path = self
             .download_dir
             .join(format!("{sanitized_name}.{transfer_id}.bifrost.part"));
-        let file = tokio::fs::File::create(&part_path).await?;
+        let file = BufWriter::with_capacity(
+            WRITE_BUFFER_CAPACITY,
+            tokio::fs::File::create(&part_path).await?,
+        );
 
         self.active.insert(
             uuid,
@@ -425,7 +429,7 @@ impl IncomingTransferManager {
 
         let flush_res = async {
             state.file.flush().await?;
-            state.file.sync_all().await
+            state.file.get_ref().sync_all().await
         }
         .await;
         drop(state.file);

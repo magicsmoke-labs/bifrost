@@ -47,8 +47,14 @@ windows-sys = { version = "0.59", features = [
 ] }
 windows = { version = "0.58", features = [
     "Data_Xml_Dom",
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
     "Foundation",
+    "Foundation_Collections",
     "Media_Control",
+    "Networking",
+    "Networking_Connectivity",
+    "Security_Credentials",
     "UI_Notifications",
 ] }
 

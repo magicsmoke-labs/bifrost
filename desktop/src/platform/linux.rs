@@ -1,11 +1,12 @@
 use crate::platform::{
-    compute_png_rgba_alias_hash, format_peer_menu_label, BatteryStatus, ClipboardWriter,
-    LocalClipboardEvent, MediaController, MediaStateSnapshot, NotificationService, PlatformRuntime,
-    RingController, TrayCommand, TraySnapshot,
+    compute_png_rgba_alias_hash, derive_wifi_direct_credentials, format_peer_menu_label,
+    BatteryStatus, ClipboardWriter, LocalClipboardEvent, MediaController, MediaStateSnapshot,
+    NotificationService, PlatformRuntime, RingController, TrayCommand, TraySnapshot,
+    WifiDirectController, WifiDirectStatus,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use bifrost_core::clipboard::{ClipboardMime, ClipboardPayload};
-use bifrost_core::protocol::MAX_CLIPBOARD_BYTES;
+use bifrost_core::protocol::{DEFAULT_PORT, MAX_CLIPBOARD_BYTES};
 use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{MenuItem, Tray, TrayService};
 use std::collections::HashMap;
@@ -1319,6 +1320,125 @@ fn read_linux_battery() -> BatteryStatus {
     BatteryStatus::default()
 }
 
+struct LinuxWifiDirectController {
+    status: Mutex<WifiDirectStatus>,
+    con_name: Mutex<Option<String>>,
+}
+
+impl LinuxWifiDirectController {
+    fn new() -> Self {
+        let has_nmcli = Command::new("nmcli").arg("--version").output().is_ok();
+        let has_wpa = Command::new("wpa_cli").arg("-v").output().is_ok();
+        let supported = has_nmcli || has_wpa;
+        Self {
+            status: Mutex::new(WifiDirectStatus {
+                supported,
+                active: false,
+                ssid: None,
+                passphrase: None,
+                host_ip: None,
+                port: DEFAULT_PORT,
+                endpoint_url: None,
+                connected_clients: 0,
+                error: if supported {
+                    None
+                } else {
+                    Some("Install NetworkManager (nmcli) or wpa_supplicant (wpa_cli) for Wi-Fi Direct".to_string())
+                },
+            }),
+            con_name: Mutex::new(None),
+        }
+    }
+}
+
+impl WifiDirectController for LinuxWifiDirectController {
+    fn status(&self) -> WifiDirectStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn start(&self, device_name: &str, pairing_key: &str, port: u16) -> Result<WifiDirectStatus> {
+        let (ssid, passphrase) = derive_wifi_direct_credentials(device_name, pairing_key);
+        let con_id = "bifrost-wifi-direct";
+        let _ = Command::new("nmcli")
+            .args(["connection", "delete", con_id])
+            .output();
+
+        let output = Command::new("nmcli")
+            .args([
+                "device",
+                "wifi",
+                "hotspot",
+                "con-name",
+                con_id,
+                "ssid",
+                &ssid,
+                "password",
+                &passphrase,
+            ])
+            .output()
+            .context("Failed to execute nmcli to start Wi-Fi Direct hotspot")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let err_msg = if stderr.is_empty() {
+                "nmcli failed to create direct Wi-Fi hotspot".to_string()
+            } else {
+                stderr
+            };
+            if let Ok(mut st) = self.status.lock() {
+                st.active = false;
+                st.error = Some(err_msg.clone());
+            }
+            bail!("{err_msg}");
+        }
+
+        let host_ip = "10.42.0.1".to_string();
+        let endpoint_url = WifiDirectStatus::build_endpoint_url(&host_ip, port);
+        if let Ok(mut cname) = self.con_name.lock() {
+            *cname = Some(con_id.to_string());
+        }
+        let next = WifiDirectStatus {
+            supported: true,
+            active: true,
+            ssid: Some(ssid),
+            passphrase: Some(passphrase),
+            host_ip: Some(host_ip),
+            port,
+            endpoint_url: Some(endpoint_url),
+            connected_clients: 0,
+            error: None,
+        };
+        if let Ok(mut st) = self.status.lock() {
+            *st = next.clone();
+        }
+        Ok(next)
+    }
+
+    fn stop(&self) -> WifiDirectStatus {
+        if let Ok(mut cname) = self.con_name.lock() {
+            if let Some(id) = cname.take() {
+                let _ = Command::new("nmcli")
+                    .args(["connection", "down", &id])
+                    .output();
+                let _ = Command::new("nmcli")
+                    .args(["connection", "delete", &id])
+                    .output();
+            }
+        }
+        if let Ok(mut st) = self.status.lock() {
+            st.active = false;
+            st.endpoint_url = None;
+            st.connected_clients = 0;
+            st.error = None;
+            return st.clone();
+        }
+        WifiDirectStatus::default()
+    }
+}
+
 pub fn init_linux_platform(enable_tray: bool, _download_dir: PathBuf) -> Result<PlatformRuntime> {
     let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
     let (notif_dismiss_tx, notif_dismiss_rx) = mpsc::unbounded_channel();
@@ -1389,9 +1509,12 @@ pub fn init_linux_platform(enable_tray: bool, _download_dir: PathBuf) -> Result<
     let media_controller: Arc<dyn MediaController> = Arc::new(LinuxMediaController::new());
     let ring_controller = Arc::new(RingController::new());
     let ring_shutdown = Arc::clone(&ring_controller);
+    let wifi_direct: Arc<dyn WifiDirectController> = Arc::new(LinuxWifiDirectController::new());
+    let wfd_shutdown = Arc::clone(&wifi_direct);
 
     let shutdown = Box::new(move || {
         ring_shutdown.stop();
+        let _ = wfd_shutdown.stop();
         if let Some(handle) = tray_handle {
             handle.shutdown();
         }
@@ -1409,6 +1532,7 @@ pub fn init_linux_platform(enable_tray: bool, _download_dir: PathBuf) -> Result<
         read_battery,
         media_controller,
         ring_controller,
+        wifi_direct,
         shutdown,
     })
 }

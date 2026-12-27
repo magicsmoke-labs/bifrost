@@ -16,10 +16,14 @@ This document is the authoritative, byte-exact wire contract shared across the R
   - `MAX_CLIPBOARD_BYTES = 33_554_432` (`32 MiB` hard ceiling).
   - `MAX_FRAME_BYTES = 33_554_432` (`32 MiB` — accommodates Base64 JSON expansion of 16 MiB PNG clipboards).
 - **Transport Classification & Smart Failover**:
+  - Wi-Fi Direct / P2P subnets (`192.168.49.0/24`, `192.168.137.0/24`, `192.168.173.0/24`) or an explicitly bound Wi-Fi Direct network interface -> `"wifi_direct"`.
   - `100.64.0.0/10` (CGNAT `100.64.x.x` – `100.127.x.x`) or `.ts.net` hostname -> `"tailscale"`.
-  - Loopback (`127.0.0.0/8`, `::1`, `localhost`) or RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) -> `"lan"`.
+  - Loopback (`127.0.0.0/8`, `::1`, `localhost`) or other RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) -> `"lan"`.
   - All other hosts -> `"wan"`.
-  - **Dual-Path Endpoint Racing**: When dialing candidate URLs for a peer/hub, clients initiate `"lan"` endpoints immediately (`0ms`) and stagger `"tailscale"` endpoints by `300ms`. LAN is preferred for high-bandwidth screen/camera/file streams; when off-LAN, clients fail over seamlessly to Tailscale, and automatically re-evaluate when network capabilities change.
+  - **Multi-Path Endpoint Racing**: Priority order is `wifi_direct > lan > tailscale > wan > relay`. When dialing candidate URLs for a peer/hub, clients initiate `"wifi_direct"` and `"lan"` endpoints immediately (`0ms`) and stagger `"tailscale"` endpoints by `750ms`. Wi-Fi Direct provides router-free, full-speed 5 GHz direct peer-to-peer links when no LAN is present or when bypassing slower WAN/Tailscale paths.
+- **High-Throughput Bulk Transfers**:
+  - `DEFAULT_CHUNK_SIZE = 262_144` (`256 KiB` per binary file chunk; `MAX_CHUNK_SIZE = 1_048_576` / `1 MiB`).
+  - TCP sockets SHOULD request `2 MiB` `SO_SNDBUF`/`SO_RCVBUF` alongside `TCP_NODELAY` and pipelined writer flushing + buffered disk I/O to saturate 5 GHz Wi-Fi Direct and Gigabit LAN links.
 - **Fast Dead-Peer Detection & Reconnect**:
   - TCP sockets MUST enable `TCP_NODELAY` and `SO_KEEPALIVE` (`15s` idle, `5s` probe interval).
   - Heartbeat: `15s` active / screen-on, `60s` idle / screen-off (sending both WebSocket control `Ping` and encrypted `PacketPayload::Ping`).
@@ -142,7 +146,7 @@ Once `auth_confirm` succeeds, ALL subsequent traffic MUST use **Encrypted Binary
 ```
 Kotlin `Json` MUST set `classDiscriminator = "type"`, `encodeDefaults = true`, `explicitNulls = true`, `ignoreUnknownKeys = true`.
 
-### 4.2 `PacketPayload` Variants (21 Total, `"type"` in `snake_case`)
+### 4.2 `PacketPayload` Variants (22 Total, `"type"` in `snake_case`)
 
 1. **`ping`**: `{ "type": "ping", "seq": u64, "sent_at_ms": u64 }`
 2. **`pong`**: `{ "type": "pong", "seq": u64, "ping_sent_at_ms": u64 }`
@@ -296,6 +300,17 @@ Kotlin `Json` MUST set `classDiscriminator = "type"`, `encodeDefaults = true`, `
       "last_clipboard_sha256": null
     }
     ```
+22. **`wifi_direct_offer`** (v2 Direct P2P Autonomous Group Owner Advertisement):
+    ```json
+    {
+      "type": "wifi_direct_offer",
+      "active": true,
+      "ssid": "DIRECT-BF-Workstation",
+      "passphrase": "<wpa2-passphrase>",
+      "host": "192.168.137.1",
+      "port": 9477
+    }
+    ```
 
 ---
 
@@ -370,9 +385,16 @@ Desktop GUI renders a QR code containing either raw UTF-8 JSON or a `bifrost://p
   "name": "Workstation",
   "psk": "<64-hex-or-passphrase>",
   "urls": [
+    "ws://192.168.137.1:9477/v1/bifrost",
     "ws://192.168.1.42:9477/v1/bifrost",
     "ws://100.64.0.12:9477/v1/bifrost"
-  ]
+  ],
+  "wifi_direct": {
+    "ssid": "DIRECT-BF-Workstation",
+    "passphrase": "<wpa2-passphrase>",
+    "host": "192.168.137.1",
+    "port": 9477
+  }
 }
 ```
-LAN `ws://` URLs MUST be ordered before Tailscale (`100.64.0.0/10`) URLs so scanners immediately prefer LAN on local Wi-Fi and fail over to Tailscale when away.
+`wifi_direct` is optional (`null`/omitted when Wi-Fi Direct hosting is inactive). Wi-Fi Direct and LAN `ws://` URLs MUST be ordered before Tailscale (`100.64.0.0/10`) URLs so scanners immediately prefer the fastest local path and fail over cleanly when away.

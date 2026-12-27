@@ -104,7 +104,7 @@ class BifrostIncomingTransferManager(
 
         synchronized(lock) {
             active.remove(offer.transferId)?.let { cleanupTransferLocked(it) }
-            val out = BufferedOutputStream(FileOutputStream(partFile), offer.chunkSize)
+            val out = BufferedOutputStream(FileOutputStream(partFile), maxOf(offer.chunkSize, 512 * 1024))
             active[offer.transferId] = ActiveTransfer(
                 transferId = offer.transferId,
                 originId = originId,

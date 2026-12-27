@@ -33,6 +33,8 @@ pub struct DesktopConfig {
     pub enable_notifications: bool,
     #[serde(default = "default_true")]
     pub enable_tray: bool,
+    #[serde(default)]
+    pub wifi_direct_enabled: bool,
 }
 
 impl Default for DesktopConfig {
@@ -49,6 +51,7 @@ impl Default for DesktopConfig {
             autostart: true,
             enable_notifications: true,
             enable_tray: true,
+            wifi_direct_enabled: false,
         }
     }
 }
@@ -266,6 +269,9 @@ enable_notifications = {enable_notifications}
 
 # Enable native system tray icon and menu
 enable_tray = {enable_tray}
+
+# Enable Wi-Fi Direct autonomous peer-to-peer hotspot for router-free max-speed transfers
+wifi_direct_enabled = {wifi_direct_enabled}
 "#,
         device_id = toml_quote(&cfg.device_id),
         device_name = toml_quote(&cfg.device_name),
@@ -278,6 +284,7 @@ enable_tray = {enable_tray}
         autostart = cfg.autostart,
         enable_notifications = cfg.enable_notifications,
         enable_tray = cfg.enable_tray,
+        wifi_direct_enabled = cfg.wifi_direct_enabled,
     )
 }
 

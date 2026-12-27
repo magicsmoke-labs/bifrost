@@ -46,6 +46,17 @@ export const MOCK_SNAPSHOT: DashboardSnapshotDto = {
   remote_media: null,
   screen_session: null,
   camera_session: null,
+  wifi_direct: {
+    supported: true,
+    active: false,
+    ssid: null,
+    passphrase: null,
+    host_ip: null,
+    port: 9477,
+    endpoint_url: null,
+    connected_clients: 0,
+    error: null,
+  },
   pairing: {
     pairing_uri: "bifrost://pair?v=2",
     qr_svg: "",
@@ -65,6 +76,7 @@ export const MOCK_SNAPSHOT: DashboardSnapshotDto = {
     autostart: true,
     enable_notifications: true,
     enable_tray: true,
+    wifi_direct_enabled: false,
   },
 };
 
@@ -293,6 +305,14 @@ export async function sendMediaCommand(
 
 export async function saveSettings(settings: DesktopSettingsDto): Promise<PairingInfoDto> {
   return invoke<PairingInfoDto>("save_settings", { settings });
+}
+
+export async function setWifiDirectEnabled(enabled: boolean): Promise<void> {
+  await invoke("set_wifi_direct_enabled", { enabled });
+}
+
+export async function refreshWifiDirect(): Promise<void> {
+  await invoke("refresh_wifi_direct");
 }
 
 export async function generateNewPairingKey(): Promise<string> {

@@ -2,11 +2,15 @@ import {
   BellOff,
   BellRing,
   Camera,
+  Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Gauge,
   Monitor,
   Network,
   QrCode,
+  Radio,
   Send,
   Server,
   ShieldCheck,
@@ -14,16 +18,20 @@ import {
   Terminal,
   Upload,
   Users,
+  Wifi,
   Zap,
 } from "lucide-react";
 import type { ComponentType, ReactNode } from "react";
 import { useState } from "react";
-import type { PeerDto } from "../../types";
+import type { PeerDto, WifiDirectStatusDto } from "../../types";
 
 interface MeshHubViewProps {
   peers: PeerDto[];
   listenAddr: string | null;
   syncPaused: boolean;
+  wifiDirect: WifiDirectStatusDto;
+  onToggleWifiDirect: (enabled: boolean) => Promise<void>;
+  onCopyLocalText: (text: string, label: string) => Promise<void>;
   onOpenQrPairing: () => void;
   onMirrorPeer: (peerId: string) => void;
   onCameraPeer: (peerId: string) => void;
@@ -58,6 +66,8 @@ const PLATFORM_META: Record<
 
 function transportBadgeClasses(kind: PeerDto["transport_kind"]): string {
   switch (kind) {
+    case "wifi_direct":
+      return "border-continuity-teal/35 bg-continuity-teal/15 text-[#7CE6FF]";
     case "lan":
       return "border-continuity-green/25 bg-continuity-green/10 text-[#7EE8A0]";
     case "tailscale":
@@ -67,6 +77,10 @@ function transportBadgeClasses(kind: PeerDto["transport_kind"]): string {
     default:
       return "border-white/10 bg-white/5 text-slate-300";
   }
+}
+
+function transportLabel(kind: PeerDto["transport_kind"]): string {
+  return kind === "wifi_direct" ? "WI-FI DIRECT" : kind;
 }
 
 function BatteryGlyph({ percent, charging }: { percent: number | null; charging: boolean | null }) {
@@ -159,6 +173,9 @@ export function MeshHubView({
   peers,
   listenAddr,
   syncPaused,
+  wifiDirect,
+  onToggleWifiDirect,
+  onCopyLocalText,
   onOpenQrPairing,
   onMirrorPeer,
   onCameraPeer,
@@ -169,6 +186,8 @@ export function MeshHubView({
   const [urlDrawerPeer, setUrlDrawerPeer] = useState<string | null>(null);
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
   const [ringingPeers, setRingingPeers] = useState<Record<string, boolean>>({});
+  const [wfdBusy, setWfdBusy] = useState(false);
+  const [showWfdPass, setShowWfdPass] = useState(false);
 
   const lowestRtt = peers
     .map((p) => p.rtt_ms)
@@ -189,7 +208,7 @@ export function MeshHubView({
         <div>
           <h1 className="view-title">Mesh Hub</h1>
           <p className="view-subtitle">
-            Connected devices over encrypted LAN &amp; Tailscale. Drag and drop files anywhere to send.
+            Connected devices over Wi-Fi Direct, LAN &amp; Tailscale. Drag and drop files anywhere to send.
           </p>
         </div>
         <button type="button" onClick={onOpenQrPairing} className="btn-primary">
@@ -232,6 +251,121 @@ export function MeshHubView({
           </div>
         </StatTile>
       </div>
+
+      {/* Wi-Fi Direct High-Speed P2P Card */}
+      <section className="glass-card relative overflow-hidden p-5">
+        {wifiDirect.active && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -right-10 -top-12 h-40 w-40 rounded-full bg-continuity-teal/20 blur-3xl"
+          />
+        )}
+        <div className="relative flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <div className="icon-tile flex h-11 w-11 shrink-0 items-center justify-center">
+              {wifiDirect.active ? (
+                <Radio className="h-5 w-5 text-continuity-teal" aria-hidden="true" />
+              ) : (
+                <Wifi className="h-5 w-5 text-slate-400" aria-hidden="true" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Wi-Fi Direct (No-LAN Direct Link)
+                </h2>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                    wifiDirect.active
+                      ? "border-continuity-teal/35 bg-continuity-teal/15 text-[#7CE6FF]"
+                      : "border-white/10 bg-white/5 text-slate-400"
+                  }`}
+                >
+                  {wifiDirect.active ? "Active • Direct P2P" : "Off"}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-400">
+                {wifiDirect.active
+                  ? "Router-free 5 GHz direct hotspot active. Android phones connect at full local Wi-Fi speed even without a LAN."
+                  : "Enable to spin up a direct peer-to-peer Wi-Fi link for maximum file transfer speed when no LAN is present."}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={wfdBusy || !wifiDirect.supported}
+            onClick={async () => {
+              setWfdBusy(true);
+              try {
+                await onToggleWifiDirect(!wifiDirect.active);
+              } finally {
+                setWfdBusy(false);
+              }
+            }}
+            className={wifiDirect.active ? "btn-secondary shrink-0" : "btn-primary shrink-0"}
+          >
+            <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+            {wfdBusy
+              ? wifiDirect.active
+                ? "Stopping..."
+                : "Starting..."
+              : wifiDirect.active
+                ? "Stop Wi-Fi Direct"
+                : "Enable Wi-Fi Direct"}
+          </button>
+        </div>
+
+        {wifiDirect.error && (
+          <p className="relative mt-3 rounded-xl border border-continuity-red/30 bg-continuity-red/10 px-3 py-2 text-xs text-red-200">
+            {wifiDirect.error}
+          </p>
+        )}
+
+        {wifiDirect.active && wifiDirect.ssid && (
+          <div className="relative mt-4 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3.5">
+            <span className="rounded-lg border border-continuity-teal/25 bg-continuity-teal/10 px-2.5 py-1 font-mono text-[11px] text-[#7CE6FF]">
+              SSID: {wifiDirect.ssid}
+            </span>
+            {wifiDirect.passphrase && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/25 px-2.5 py-1 font-mono text-[11px] text-slate-200">
+                <span>
+                  Pass: {showWfdPass ? wifiDirect.passphrase : "••••••••••••"}
+                </span>
+                <button
+                  type="button"
+                  aria-label={showWfdPass ? "Hide Wi-Fi Direct passphrase" : "Show Wi-Fi Direct passphrase"}
+                  onClick={() => setShowWfdPass((v) => !v)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  {showWfdPass ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Copy Wi-Fi Direct passphrase"
+                  onClick={() => void onCopyLocalText(wifiDirect.passphrase!, "Wi-Fi Direct passphrase")}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+            {wifiDirect.endpoint_url && (
+              <span className="rounded-lg border border-white/10 bg-black/25 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                {wifiDirect.endpoint_url}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onOpenQrPairing}
+              className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-continuity-blue/30 bg-continuity-blue/15 px-3 py-1 text-[11px] font-medium text-blue-200 hover:bg-continuity-blue/25"
+            >
+              <QrCode className="h-3 w-3" aria-hidden="true" />
+              Show Direct QR
+            </button>
+          </div>
+        )}
+      </section>
 
       {/* Device grid or empty state */}
       {peers.length === 0 ? (
@@ -299,7 +433,7 @@ export function MeshHubView({
                             peer.transport_kind
                           )}`}
                         >
-                          {peer.transport_kind}
+                          {transportLabel(peer.transport_kind)}
                         </span>
                         {peer.rtt_ms !== null && (
                           <span className="chip py-px font-mono tabular-nums">{peer.rtt_ms} ms</span>

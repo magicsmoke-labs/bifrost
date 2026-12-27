@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
 use bifrost_core::clipboard::{compute_rgba_pixel_hash, ClipboardMime, ClipboardPayload};
 use bifrost_core::mesh::PeerInfo;
-use bifrost_core::protocol::PlatformKind;
+use bifrost_core::protocol::{PlatformKind, DEFAULT_PORT, WS_PATH};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -55,6 +57,87 @@ pub struct MediaStateSnapshot {
 pub trait MediaController: Send + Sync {
     fn read_media_state(&self) -> Option<MediaStateSnapshot>;
     fn execute_command(&self, command: &str, volume_percent: Option<u8>) -> Result<()>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WifiDirectStatus {
+    pub supported: bool,
+    pub active: bool,
+    pub ssid: Option<String>,
+    pub passphrase: Option<String>,
+    pub host_ip: Option<String>,
+    pub port: u16,
+    pub endpoint_url: Option<String>,
+    pub connected_clients: usize,
+    pub error: Option<String>,
+}
+
+impl Default for WifiDirectStatus {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            active: false,
+            ssid: None,
+            passphrase: None,
+            host_ip: None,
+            port: DEFAULT_PORT,
+            endpoint_url: None,
+            connected_clients: 0,
+            error: None,
+        }
+    }
+}
+
+impl WifiDirectStatus {
+    pub fn build_endpoint_url(host_ip: &str, port: u16) -> String {
+        format!("ws://{host_ip}:{port}{WS_PATH}")
+    }
+}
+
+pub trait WifiDirectController: Send + Sync {
+    fn status(&self) -> WifiDirectStatus;
+    fn start(&self, device_name: &str, pairing_key: &str, port: u16) -> Result<WifiDirectStatus>;
+    fn stop(&self) -> WifiDirectStatus;
+}
+
+/// Derives a Wi-Fi Direct compliant SSID (`DIRECT-XY-<name>`, <=32 ASCII bytes) and a
+/// deterministic 16-char WPA2 passphrase from `pairing_key` so paired peers can reconnect
+/// offline without re-scanning QR codes.
+pub fn derive_wifi_direct_credentials(device_name: &str, pairing_key: &str) -> (String, String) {
+    let mut prefix_hasher = Sha256::new();
+    prefix_hasher.update(b"bifrost-wfd-ssid:");
+    prefix_hasher.update(pairing_key.trim().as_bytes());
+    let prefix_digest = prefix_hasher.finalize();
+    const ALNUM: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let c1 = ALNUM[(prefix_digest[0] as usize) % ALNUM.len()] as char;
+    let c2 = ALNUM[(prefix_digest[1] as usize) % ALNUM.len()] as char;
+
+    let clean_name: String = device_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(14)
+        .collect();
+    let suffix = if clean_name.is_empty() {
+        "Bifrost".to_string()
+    } else {
+        format!("Bifrost-{clean_name}")
+    };
+    let mut ssid = format!("DIRECT-{c1}{c2}-{suffix}");
+    if ssid.len() > 32 {
+        ssid.truncate(32);
+    }
+
+    let mut pass_hasher = Sha256::new();
+    pass_hasher.update(b"bifrost-wfd-pass:");
+    pass_hasher.update(pairing_key.trim().as_bytes());
+    let pass_digest = pass_hasher.finalize();
+    let passphrase: String = pass_digest
+        .iter()
+        .take(16)
+        .map(|b| ALNUM[(*b as usize) % ALNUM.len()] as char)
+        .collect();
+
+    (ssid, passphrase)
 }
 
 /// Cancellable background ring alert controller for Find My Device.
@@ -166,6 +249,7 @@ pub struct PlatformRuntime {
     pub read_battery: Arc<dyn Fn() -> BatteryStatus + Send + Sync>,
     pub media_controller: Arc<dyn MediaController>,
     pub ring_controller: Arc<RingController>,
+    pub wifi_direct: Arc<dyn WifiDirectController>,
     pub shutdown: Box<dyn FnOnce() + Send>,
 }
 
@@ -542,6 +626,23 @@ mod tests {
             format_peer_menu_label(&linux),
             "Linux-Laptop (Linux) — AC [Paused]"
         );
+    }
+
+    #[test]
+    fn derive_wifi_direct_credentials_is_spec_compliant_and_deterministic() {
+        let (ssid1, pass1) = derive_wifi_direct_credentials("My Gaming PC!!", "test-key-123");
+        let (ssid2, pass2) = derive_wifi_direct_credentials("My Gaming PC!!", "test-key-123");
+        assert_eq!(ssid1, ssid2);
+        assert_eq!(pass1, pass2);
+        assert!(ssid1.starts_with("DIRECT-"));
+        assert_eq!(ssid1.as_bytes()[9], b'-');
+        assert!(ssid1.len() <= 32);
+        assert!(pass1.len() >= 8 && pass1.len() <= 63);
+        assert!(pass1.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        let (ssid3, pass3) = derive_wifi_direct_credentials("My Gaming PC!!", "different-key");
+        assert_ne!(pass1, pass3);
+        assert_ne!(ssid1, ssid3);
     }
 
     #[test]
