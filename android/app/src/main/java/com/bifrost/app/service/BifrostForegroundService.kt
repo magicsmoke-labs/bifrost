@@ -43,6 +43,7 @@ import com.bifrost.app.protocol.PacketPayload
 import com.bifrost.app.protocol.TransportKind
 import com.bifrost.app.protocol.VideoStreamFrame
 import com.bifrost.app.protocol.WifiDirectCredentials
+import com.bifrost.app.shizuku.ShizukuHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -405,6 +406,11 @@ class BifrostForegroundService : LifecycleService() {
         super.onCreate()
         instanceRef = WeakReference(this)
         BifrostRepository.init(applicationContext)
+        ShizukuHelper.init(applicationContext)
+        ShizukuHelper.addOnServiceReadyListener {
+            BifrostRepository.refreshPrivilegeProbe()
+            reloadClipboardController()
+        }
 
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannels()
@@ -431,6 +437,7 @@ class BifrostForegroundService : LifecycleService() {
         remoteInputInjector = RemoteInputInjector(
             context = applicationContext,
             isRootAvailable = { BifrostRepository.clipboardModeStatus.value.rootAvailable },
+            isShizukuAvailable = { ShizukuHelper.status.value.ready },
         )
 
         remoteCameraController = RemoteCameraController(
@@ -674,6 +681,7 @@ class BifrostForegroundService : LifecycleService() {
         BifrostRepository.updateRingActive(false)
         wifiDirectManager.disconnect()
         clipboardController?.stop()
+        ShizukuHelper.unbindUserService()
         wsClient.stop()
         transferManager.cancelAll()
         cancelAllTransferProgressNotifications()

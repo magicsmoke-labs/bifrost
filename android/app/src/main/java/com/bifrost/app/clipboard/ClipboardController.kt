@@ -14,6 +14,7 @@ import com.bifrost.app.clipboard.xposed.LsposedStatus
 import com.bifrost.app.protocol.PacketPayload
 import com.bifrost.app.service.ClipboardModePreference
 import com.bifrost.app.service.ClipboardModeStatus
+import com.bifrost.app.shizuku.ShizukuHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -39,6 +40,7 @@ class ClipboardController(
     companion object {
         private const val TAG = "ClipboardController"
         const val MODE_LSPOSED = "lsposed_hook"
+        const val MODE_SHIZUKU = "shizuku"
         const val MODE_PRIVILEGED_ROOT = "privileged_root"
         const val MODE_STANDARD_FALLBACK = "standard_fallback"
     }
@@ -48,6 +50,7 @@ class ClipboardController(
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
     private var rootBridge: RootClipboardBridge? = null
+    private var shizukuBridge: ShizukuClipboardBridge? = null
     private var nativeListenerRegistered = false
 
     @Volatile
@@ -64,13 +67,18 @@ class ClipboardController(
         stop()
         scope.launch(Dispatchers.IO) {
             val lsposedActive = LsposedStatus.isLsposedActive()
+            val shizukuStatus = ShizukuHelper.refreshStatus()
             val rootAvailable = RootClipboardBridge.probeRootAccess()
 
             val chosenMode = when (preference) {
                 ClipboardModePreference.AUTO -> when {
                     lsposedActive -> MODE_LSPOSED
+                    shizukuStatus.ready -> MODE_SHIZUKU
                     rootAvailable -> MODE_PRIVILEGED_ROOT
                     else -> MODE_STANDARD_FALLBACK
+                }
+                ClipboardModePreference.SHIZUKU -> {
+                    if (shizukuStatus.ready) MODE_SHIZUKU else MODE_STANDARD_FALLBACK
                 }
                 ClipboardModePreference.PRIVILEGED_ROOT -> {
                     if (rootAvailable) MODE_PRIVILEGED_ROOT else MODE_STANDARD_FALLBACK
@@ -80,6 +88,17 @@ class ClipboardController(
 
             activeMode = chosenMode
             when (chosenMode) {
+                MODE_SHIZUKU -> {
+                    val bridge = ShizukuClipboardBridge(context, scope) { mime, bytes, alias ->
+                        processLocalCapture(mime, bytes, alias)
+                    }
+                    if (bridge.start()) {
+                        shizukuBridge = bridge
+                    } else {
+                        activeMode = MODE_STANDARD_FALLBACK
+                        registerNativeListenerOnMain()
+                    }
+                }
                 MODE_PRIVILEGED_ROOT -> {
                     val bridge = RootClipboardBridge(context, scope) { mime, bytes, alias ->
                         processLocalCapture(mime, bytes, alias)
@@ -101,13 +120,21 @@ class ClipboardController(
                     activeMode = activeMode,
                     rootAvailable = rootAvailable,
                     lsposedActive = lsposedActive,
+                    shizukuInstalled = shizukuStatus.installed,
+                    shizukuRunning = shizukuStatus.binderAlive,
+                    shizukuGranted = shizukuStatus.permissionGranted,
                 )
             )
-            Log.i(TAG, "ClipboardController started in mode=$activeMode (lsposed=$lsposedActive, root=$rootAvailable)")
+            Log.i(
+                TAG,
+                "ClipboardController started in mode=$activeMode (lsposed=$lsposedActive, shizuku=${shizukuStatus.ready}, root=$rootAvailable)"
+            )
         }
     }
 
     fun stop() {
+        shizukuBridge?.stop()
+        shizukuBridge = null
         rootBridge?.stop()
         rootBridge = null
         mainHandler.post {

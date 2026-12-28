@@ -64,6 +64,7 @@ private enum class BifrostTab(val label: String, val icon: ImageVector) {
 fun BifrostApp(
     onRequestNotificationPermission: () -> Unit,
     onPickFileToSend: (targetDeviceId: String?) -> Unit,
+    onPickFileForNfcTap: () -> Unit = {},
 ) {
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     val connectionState by BifrostRepository.connectionState.collectAsState()
@@ -145,7 +146,10 @@ fun BifrostApp(
                     label = "tabContent",
                 ) { tab ->
                     when (tab) {
-                        BifrostTab.MESH -> MeshTab(onPickFileToSend = onPickFileToSend)
+                        BifrostTab.MESH -> MeshTab(
+                            onPickFileToSend = onPickFileToSend,
+                            onPickFileForNfcTap = onPickFileForNfcTap,
+                        )
                         BifrostTab.PAIRING -> PairingTab()
                         BifrostTab.SETUP -> SetupTab(
                             onRequestNotificationPermission = onRequestNotificationPermission,

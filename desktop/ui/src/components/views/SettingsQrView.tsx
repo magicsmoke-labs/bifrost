@@ -4,6 +4,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Nfc,
   RefreshCw,
   Save,
 } from "lucide-react";
@@ -63,6 +64,10 @@ export function SettingsQrView({
     setCopiedUri(true);
     window.setTimeout(() => setCopiedUri(false), 1800);
   };
+
+  const compactNfcTapUri = `bifrost://tap?id=${encodeURIComponent(
+    pairing.device_id
+  )}&name=${encodeURIComponent(pairing.device_name)}`;
 
   const handleRotateKey = async () => {
     const fresh = await onGenerateKey();
@@ -158,7 +163,18 @@ export function SettingsQrView({
                 <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
                 Copy PSK
               </button>
+              <button
+                type="button"
+                onClick={() => void onCopyLocalText(compactNfcTapUri, "NFC Tap URI")}
+                className="btn-secondary"
+              >
+                <Nfc className="h-3.5 w-3.5" aria-hidden="true" />
+                Copy NFC Tap URI
+              </button>
             </div>
+            <p className="text-[11px] text-slate-500">
+              NFC Tap-to-Send: tap <span className="text-slate-300">Write Tag</span> in Bifrost Android to program an NFC sticker for this PC (or write the NFC Tap URI directly).
+            </p>
           </div>
         </div>
       </section>

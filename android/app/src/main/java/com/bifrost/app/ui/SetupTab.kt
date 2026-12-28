@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -59,6 +60,7 @@ import com.bifrost.app.media.BifrostInputAccessibilityService
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ClipboardModePreference
+import com.bifrost.app.shizuku.ShizukuHelper
 import com.bifrost.app.ui.theme.Continuity
 import com.bifrost.app.ui.theme.GlassCard
 import com.bifrost.app.ui.theme.GlassPill
@@ -76,6 +78,7 @@ fun SetupTab(
     val scope = rememberCoroutineScope()
     val settings by BifrostRepository.settings.collectAsState()
     val clipStatus by BifrostRepository.clipboardModeStatus.collectAsState()
+    val shizukuStatus by ShizukuHelper.status.collectAsState()
 
     val notifListenerGranted = isNotificationListenerEnabled(context)
     val batteryOptIgnored = isIgnoringBatteryOptimizations(context)
@@ -124,6 +127,21 @@ fun SetupTab(
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
                 StatusBadgeRow(
+                    label = "Shizuku (Non-Root)",
+                    value = when {
+                        shizukuStatus.ready && shizukuStatus.serviceBound -> "Active (ADB Shell)"
+                        shizukuStatus.ready -> "Granted"
+                        shizukuStatus.binderAlive -> "Needs Permission"
+                        shizukuStatus.installed -> "Installed (Stopped)"
+                        else -> "Not Installed"
+                    },
+                    positive = shizukuStatus.ready,
+                )
+                HorizontalDivider(
+                    color = Continuity.Hairline,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+                StatusBadgeRow(
                     label = "Root (su) Access",
                     value = if (clipStatus.rootAvailable) "Detected" else "Not Detected",
                     positive = clipStatus.rootAvailable,
@@ -140,8 +158,64 @@ fun SetupTab(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
+                if (shizukuStatus.binderAlive && !shizukuStatus.permissionGranted) {
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val ok = ShizukuHelper.requestPermission()
+                            if (!ok) {
+                                Toast.makeText(
+                                    context,
+                                    "Shizuku binder not ready — open Shizuku app and start via Wireless Debugging",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = Continuity.Blue,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("Grant Shizuku Permission (No Root)")
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                } else if (!shizukuStatus.ready) {
+                    OutlinedButton(
+                        onClick = {
+                            val launch = context.packageManager.getLaunchIntentForPackage(
+                                ShizukuHelper.SHIZUKU_PACKAGE
+                            )
+                            if (launch != null) {
+                                context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            } else {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse("https://shizuku.rikka.app/"),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Continuity.Blue.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = if (shizukuStatus.installed) {
+                                "Open Shizuku App (Start Wireless Debugging)"
+                            } else {
+                                "Install Shizuku (Zero-Root Privileged Mode)"
+                            },
+                            color = Continuity.Blue,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
                 OutlinedButton(
                     onClick = {
+                        ShizukuHelper.refreshStatus()
                         BifrostRepository.refreshPrivilegeProbe()
                         BifrostForegroundService.reloadClipboardMode(context)
                     },
@@ -156,7 +230,7 @@ fun SetupTab(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Re-check Root & LSPosed Status", color = Continuity.TextPrimary)
+                    Text("Re-check Shizuku, Root & LSPosed", color = Continuity.TextPrimary)
                 }
             }
         }
@@ -235,11 +309,13 @@ fun SetupTab(
                                 Text(
                                     text = when (pref) {
                                         ClipboardModePreference.AUTO ->
-                                            "Uses LSPosed if active, else root app_process Binder daemon, else focus/Tile/Share fallback."
+                                            "Uses LSPosed -> Shizuku (no root!) -> Root su -> focus/Tile/Share fallback."
+                                        ClipboardModePreference.SHIZUKU ->
+                                            "Zero-root ADB Wireless Debugging Binder listener + shell remote input via Shizuku (0% idle CPU)."
                                         ClipboardModePreference.PRIVILEGED_ROOT ->
                                             "Event-driven root Binder listener via su + app_process (0% idle CPU)."
                                         ClipboardModePreference.STANDARD_FALLBACK ->
-                                            "Zero root: pushes on app focus, Quick Settings Tile, Share Sheet, or notification tap."
+                                            "Zero privileges: pushes on app focus, Quick Settings Tile, Share Sheet, or notification tap."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Continuity.TextSecondary,

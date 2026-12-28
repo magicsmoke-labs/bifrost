@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Log
 import com.bifrost.app.BuildConfig
+import com.bifrost.app.nfc.NfcTapManager
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +35,7 @@ class BifrostDebugReceiver : BroadcastReceiver() {
         const val ACTION_DEBUG_DROP_CONNECTION = "com.bifrost.app.DEBUG_DROP_CONNECTION"
         const val ACTION_DEBUG_DUMP_STATE = "com.bifrost.app.DEBUG_DUMP_STATE"
         const val ACTION_DEBUG_WIFI_DIRECT = "com.bifrost.app.DEBUG_WIFI_DIRECT"
+        const val ACTION_DEBUG_NFC_TAP = "com.bifrost.app.DEBUG_NFC_TAP"
 
         private val debugScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
@@ -128,6 +130,16 @@ class BifrostDebugReceiver : BroadcastReceiver() {
                     "connect" -> BifrostForegroundService.connectWifiDirect(appContext)
                     "host" -> BifrostForegroundService.hostWifiDirectGroup(appContext)
                     "disconnect" -> BifrostForegroundService.disconnectWifiDirect(appContext)
+                }
+            }
+            ACTION_DEBUG_NFC_TAP -> {
+                val stageText = intent.getStringExtra("stage_text")
+                if (!stageText.isNullOrBlank()) {
+                    NfcTapManager.stageText(stageText)
+                }
+                val tapUri = intent.getStringExtra("tap_uri")
+                if (!tapUri.isNullOrBlank()) {
+                    NfcTapManager.onUriIntentDiscovered(appContext, tapUri)
                 }
             }
         }

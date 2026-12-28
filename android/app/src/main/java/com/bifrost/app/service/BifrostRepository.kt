@@ -14,9 +14,11 @@ import com.bifrost.app.clipboard.ClipboardController
 import com.bifrost.app.clipboard.RootClipboardBridge
 import com.bifrost.app.clipboard.xposed.LsposedStatus
 import com.bifrost.app.crypto.BifrostCrypto
+import com.bifrost.app.nfc.NfcTapManager
 import com.bifrost.app.protocol.BifrostConstants
 import com.bifrost.app.protocol.TransportKind
 import com.bifrost.app.protocol.WifiDirectCredentials
+import com.bifrost.app.shizuku.ShizukuHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,7 +37,8 @@ import java.util.Locale
 private val Context.bifrostDataStore: DataStore<Preferences> by preferencesDataStore(name = "bifrost_settings")
 
 enum class ClipboardModePreference(val id: String, val label: String) {
-    AUTO("auto", "Auto (LSPosed -> Root -> Fallback)"),
+    AUTO("auto", "Auto (LSPosed -> Shizuku -> Root -> Fallback)"),
+    SHIZUKU("shizuku", "Shizuku (Non-Root ADB Shell)"),
     PRIVILEGED_ROOT("privileged_root", "Privileged Root (su + app_process)"),
     STANDARD_FALLBACK("standard_fallback", "Standard Non-Root Fallback");
 
@@ -94,6 +97,9 @@ data class ClipboardModeStatus(
     val activeMode: String = ClipboardController.MODE_STANDARD_FALLBACK,
     val rootAvailable: Boolean = false,
     val lsposedActive: Boolean = false,
+    val shizukuInstalled: Boolean = false,
+    val shizukuRunning: Boolean = false,
+    val shizukuGranted: Boolean = false,
 )
 
 data class ActivityLogEntry(
@@ -203,6 +209,7 @@ object BifrostRepository {
             initialized = true
         }
         repoScope.launch {
+            ShizukuHelper.init(appContext)
             loadSettings(appContext)
             refreshPrivilegeProbe()
         }
@@ -360,12 +367,17 @@ object BifrostRepository {
     fun refreshPrivilegeProbe() {
         repoScope.launch {
             val lsposed = LsposedStatus.isLsposedActive()
+            val shizuku = ShizukuHelper.refreshStatus()
             val root = RootClipboardBridge.probeRootAccess()
             val cur = _clipboardModeStatus.value
             _clipboardModeStatus.value = cur.copy(
                 rootAvailable = root,
                 lsposedActive = lsposed,
+                shizukuInstalled = shizuku.installed,
+                shizukuRunning = shizuku.binderAlive,
+                shizukuGranted = shizuku.permissionGranted,
             )
+            flushDebugE2eStateIfDebug()
         }
     }
 
@@ -575,6 +587,12 @@ object BifrostRepository {
             .put("last_opened_url", _lastOpenedUrl.value ?: JSONObject.NULL)
             .put("wifi_direct_saved", wfdSavedJson)
             .put("wifi_direct_state", wfdStateStr)
+            .put("shizuku_installed", _clipboardModeStatus.value.shizukuInstalled)
+            .put("shizuku_running", _clipboardModeStatus.value.shizukuRunning)
+            .put("shizuku_granted", _clipboardModeStatus.value.shizukuGranted)
+            .put("clipboard_mode", _clipboardModeStatus.value.activeMode)
+            .put("nfc_staged", NfcTapManager.stagedItem.value?.label ?: JSONObject.NULL)
+            .put("nfc_last_feedback", NfcTapManager.lastTapFeedback.value ?: JSONObject.NULL)
     }
 
     private fun parseEndpointsJson(raw: String?): List<String> {

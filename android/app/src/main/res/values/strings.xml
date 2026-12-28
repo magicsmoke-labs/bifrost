@@ -2,6 +2,8 @@
 <resources>
     <string name="app_name">Bifrost</string>
     <string name="share_to_bifrost">Send to Bifrost</string>
+    <string name="share_to_bifrost_nfc">Bifrost NFC Tap-to-Send</string>
+    <string name="nfc_hce_description">Bifrost NFC Tap-to-Send</string>
     <string name="notification_listener_label">Bifrost Notification Sync</string>
     <string name="accessibility_service_label">Bifrost Remote Input</string>
     <string name="accessibility_service_description">Allows Bifrost to inject touch, scroll, and navigation gestures when mirroring your screen to a paired desktop.</string>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/nfc_hce_description"
+    android:requireDeviceUnlock="false">
+    <aid-group
+        android:category="other"
+        android:description="@string/nfc_hce_description">
+        <!-- Custom Bifrost Tap-to-Send AID: F0 + ASCII("BIFROST") + 01 -->
+        <aid-filter android:name="F0424946524F535401" />
+    </aid-group>
+</host-apdu-service>

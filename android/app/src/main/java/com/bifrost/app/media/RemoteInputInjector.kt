@@ -5,18 +5,21 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
 import com.bifrost.app.protocol.PacketPayload
+import com.bifrost.app.shizuku.ShizukuHelper
 import java.io.BufferedWriter
 import java.io.OutputStreamWriter
 
 /**
  * Injects incoming [PacketPayload.InputEvent] commands (`tap`, `swipe`, `scroll`, `text`,
  * `nav_back`, `nav_home`, `nav_recents`, `nav_lock`, `key`) using:
- * 1. Persistent Root `su` `input` shell when Root mode is active
- * 2. [BifrostInputAccessibilityService] (`dispatchGesture` / `performGlobalAction`) otherwise
+ * 1. Shizuku UserService (`uid=2000` ADB shell, zero root required!)
+ * 2. Persistent Root `su` `input` shell when Root mode is active
+ * 3. [BifrostInputAccessibilityService] (`dispatchGesture` / `performGlobalAction`) otherwise
  */
 class RemoteInputInjector(
     private val context: Context,
     private val isRootAvailable: () -> Boolean,
+    private val isShizukuAvailable: () -> Boolean = { false },
 ) {
     companion object {
         private const val TAG = "RemoteInputInjector"
@@ -34,9 +37,14 @@ class RemoteInputInjector(
         val y2 = (event.endNormY.coerceIn(0f, 1f) * h)
         val durationMs = event.durationMs.coerceIn(20, 2000)
 
+        if (isShizukuAvailable()) {
+            val cmd = buildShellInputCommand(event, x1, y1, x2, y2, durationMs, w, h)
+            if (cmd != null && ShizukuHelper.execShellCommand(cmd)) return
+        }
+
         if (isRootAvailable()) {
-            val handled = injectViaRoot(event, x1, y1, x2, y2, durationMs, w, h)
-            if (handled) return
+            val cmd = buildShellInputCommand(event, x1, y1, x2, y2, durationMs, w, h)
+            if (cmd != null && sendRootCommand(cmd)) return
         }
 
         injectViaAccessibility(event, x1, y1, x2, y2, durationMs, h)
@@ -51,7 +59,7 @@ class RemoteInputInjector(
         }
     }
 
-    private fun injectViaRoot(
+    private fun buildShellInputCommand(
         event: PacketPayload.InputEvent,
         x1: Float,
         y1: Float,
@@ -60,8 +68,8 @@ class RemoteInputInjector(
         durationMs: Int,
         displayW: Int,
         displayH: Int,
-    ): Boolean {
-        val cmd = when (event.kind) {
+    ): String? {
+        return when (event.kind) {
             "tap" -> "input tap ${x1.toInt()} ${y1.toInt()}"
             "swipe" -> "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} $durationMs"
             "scroll" -> {
@@ -75,20 +83,18 @@ class RemoteInputInjector(
             }
             "text" -> {
                 val safe = sanitizeShellText(event.text.orEmpty())
-                if (safe.isEmpty()) return true
-                "input text '$safe'"
+                if (safe.isEmpty()) null else "input text '$safe'"
             }
             "nav_back" -> "input keyevent 4"
             "nav_home" -> "input keyevent 3"
             "nav_recents" -> "input keyevent 187"
             "nav_lock" -> "input keyevent 26"
             "key" -> {
-                val code = event.keyCode ?: return true
+                val code = event.keyCode ?: return null
                 "input keyevent $code"
             }
-            else -> return false
+            else -> null
         }
-        return sendRootCommand(cmd)
     }
 
     private fun injectViaAccessibility(

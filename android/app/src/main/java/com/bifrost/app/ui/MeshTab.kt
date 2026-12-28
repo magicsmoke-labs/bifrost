@@ -1,5 +1,7 @@
 package com.bifrost.app.ui
 
+import android.content.Intent
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Laptop
+import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
@@ -72,6 +75,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bifrost.app.nfc.NfcHardwareStatus
+import com.bifrost.app.nfc.NfcTapManager
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ConnectionState
@@ -90,6 +95,7 @@ import com.bifrost.app.ui.theme.glassCardColors
 @Composable
 fun MeshTab(
     onPickFileToSend: (targetDeviceId: String?) -> Unit,
+    onPickFileForNfcTap: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val serviceRunning by BifrostRepository.serviceRunning.collectAsState()
@@ -102,6 +108,11 @@ fun MeshTab(
     val logs by BifrostRepository.activityLog.collectAsState()
     val ringActive by BifrostRepository.ringActive.collectAsState()
     val wifiDirectState by BifrostRepository.wifiDirectState.collectAsState()
+    val nfcStaged by NfcTapManager.stagedItem.collectAsState()
+    val nfcWriteReq by NfcTapManager.writeRequest.collectAsState()
+    val nfcReaderActive by NfcTapManager.readerActive.collectAsState()
+    val nfcFeedback by NfcTapManager.lastTapFeedback.collectAsState()
+    val nfcHardware = NfcTapManager.hardwareStatus(context)
 
     val hostP2pPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -476,6 +487,172 @@ fun MeshTab(
                                 border = BorderStroke(1.dp, Continuity.HairlineStrong),
                             ) {
                                 Text("Host 5G", color = Continuity.TextPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // NFC Tap-to-Send Card
+        item(key = "nfcTap") {
+            val nfcArmed = nfcStaged != null || nfcWriteReq != null || nfcReaderActive
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                borderColor = if (nfcArmed) Continuity.Violet.copy(alpha = 0.42f) else Continuity.Hairline,
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(
+                            icon = Icons.Filled.Nfc,
+                            tint = if (nfcArmed) Continuity.Violet else Continuity.TextSecondary,
+                            size = 42.dp,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "NFC Tap-to-Send",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                when {
+                                    nfcWriteReq != null -> GlassPill(text = "WRITE TAG", tint = Continuity.Amber)
+                                    nfcStaged != null -> GlassPill(text = "ARMED", tint = Continuity.Violet)
+                                    nfcReaderActive -> GlassPill(text = "SCANNING", tint = Continuity.Blue)
+                                    nfcHardware == NfcHardwareStatus.READY ->
+                                        GlassPill(text = "READY", tint = Continuity.Green, filled = false)
+                                    nfcHardware == NfcHardwareStatus.DISABLED ->
+                                        GlassPill(text = "NFC OFF", tint = Continuity.Amber)
+                                    else ->
+                                        GlassPill(text = "NO NFC", tint = Continuity.TextTertiary, filled = false)
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = when {
+                                    nfcWriteReq != null ->
+                                        "Hold a blank NFC sticker to the back of your phone to program for ${nfcWriteReq!!.peerName}."
+                                    nfcStaged != null ->
+                                        "${nfcStaged!!.label} • Tap your PC's NFC sticker or another Bifrost phone."
+                                    nfcFeedback != null -> nfcFeedback!!
+                                    nfcHardware == NfcHardwareStatus.DISABLED ->
+                                        "Turn on Android NFC to tap PC stickers or beam files phone-to-phone."
+                                    else ->
+                                        "Stage a file or clipboard, then tap a PC NFC sticker or another Bifrost phone."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Continuity.TextSecondary,
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    if (nfcHardware == NfcHardwareStatus.DISABLED) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_NFC_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(42.dp),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Continuity.Amber.copy(alpha = 0.45f)),
+                        ) {
+                            Text("Enable NFC in Settings", color = Continuity.Amber)
+                        }
+                    } else if (nfcWriteReq != null) {
+                        OutlinedButton(
+                            onClick = { NfcTapManager.cancelWriteTag() },
+                            modifier = Modifier.fillMaxWidth().height(42.dp),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                        ) {
+                            Text("Cancel NFC Tag Write", color = Continuity.TextPrimary)
+                        }
+                    } else if (nfcStaged != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { NfcTapManager.setPhoneTapReaderMode(!nfcReaderActive) },
+                                modifier = Modifier.weight(1f).height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (nfcReaderActive) Continuity.Blue else Continuity.Violet,
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Text(if (nfcReaderActive) "Stop Reader" else "Tap Phone")
+                            }
+                            OutlinedButton(
+                                onClick = { NfcTapManager.clearStaged() },
+                                modifier = Modifier.height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                            ) {
+                                Text("Clear", color = Continuity.TextPrimary)
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = onPickFileForNfcTap,
+                                enabled = nfcHardware == NfcHardwareStatus.READY,
+                                modifier = Modifier.weight(1f).height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Continuity.Violet,
+                                    contentColor = Color.White,
+                                    disabledContainerColor = Continuity.GlassFill,
+                                    disabledContentColor = Continuity.TextTertiary,
+                                ),
+                            ) {
+                                Text("Stage File")
+                            }
+                            OutlinedButton(
+                                onClick = { NfcTapManager.stageCurrentClipboard() },
+                                enabled = nfcHardware == NfcHardwareStatus.READY,
+                                modifier = Modifier.height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                            ) {
+                                Text("Clipboard", color = Continuity.TextPrimary)
+                            }
+                            val targetPeer = peers.firstOrNull { it.deviceId == selectedTargetId }
+                                ?: peers.firstOrNull { it.platform.lowercase() != "android" }
+                                ?: peers.firstOrNull()
+                            OutlinedButton(
+                                onClick = {
+                                    if (targetPeer != null) {
+                                        NfcTapManager.armWritePeerTag(
+                                            peerDeviceId = targetPeer.deviceId,
+                                            peerName = targetPeer.deviceName,
+                                        )
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "Connect to your PC first to write its NFC sticker",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                                enabled = nfcHardware == NfcHardwareStatus.READY,
+                                modifier = Modifier.height(42.dp),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, Continuity.HairlineStrong),
+                            ) {
+                                Text("Write Tag", color = Continuity.TextPrimary)
                             }
                         }
                     }

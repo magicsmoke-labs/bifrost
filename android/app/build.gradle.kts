@@ -40,6 +40,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     testOptions {
@@ -85,6 +86,10 @@ dependencies {
 
     // Pure-Java ZXing for QR code decoding
     implementation("com.google.zxing:core:3.5.3")
+
+    // Shizuku for non-root ADB shell privileged clipboard, remote input, and capture
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

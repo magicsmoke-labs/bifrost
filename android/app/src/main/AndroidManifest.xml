@@ -29,6 +29,18 @@
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.NFC" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
+
+    <uses-feature
+        android:name="android.hardware.nfc"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.nfc.hce"
+        android:required="false" />
 
     <uses-feature
         android:name="android.hardware.camera"
@@ -121,6 +133,57 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".nfc.NfcTapActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:theme="@style/Theme.Bifrost.Transparent">
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="bifrost" android:host="tap" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="bifrost" android:host="pair" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="bifrost" android:host="tap" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".nfc.NfcStageShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_to_bifrost_nfc"
+            android:noHistory="true"
+            android:theme="@style/Theme.Bifrost.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".nfc.BifrostNfcHceService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NFC_SERVICE">
+            <intent-filter>
+                <action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.nfc.cardemulation.host_apdu_service"
+                android:resource="@xml/bifrost_nfc_aid_list" />
+        </service>
+
         <service
             android:name=".service.BifrostForegroundService"
             android:enabled="true"
@@ -183,6 +246,7 @@
                 <action android:name="com.bifrost.app.DEBUG_DROP_CONNECTION" />
                 <action android:name="com.bifrost.app.DEBUG_DUMP_STATE" />
                 <action android:name="com.bifrost.app.DEBUG_WIFI_DIRECT" />
+                <action android:name="com.bifrost.app.DEBUG_NFC_TAP" />
             </intent-filter>
         </receiver>
 
@@ -195,5 +259,13 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>

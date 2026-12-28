@@ -1,6 +1,7 @@
 package com.bifrost.app
 
 import android.Manifest
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -10,16 +11,23 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import com.bifrost.app.clipboard.ClipboardController
+import com.bifrost.app.nfc.NfcTapManager
 import com.bifrost.app.service.BifrostForegroundService
 import com.bifrost.app.service.BifrostRepository
 import com.bifrost.app.service.ConnectionState
+import com.bifrost.app.shizuku.ShizukuHelper
 import com.bifrost.app.ui.BifrostApp
 import com.bifrost.app.ui.theme.BifrostTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingFileTargetDeviceId: String? = null
+    private var nfcAdapter: NfcAdapter? = null
+    private var isActivityResumed: Boolean = false
+    private var readerModeEnabled: Boolean = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -46,10 +54,31 @@ class MainActivity : ComponentActivity() {
         pendingFileTargetDeviceId = null
     }
 
+    private val nfcStageFilePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            NfcTapManager.stageFile(applicationContext, uri)
+            Toast.makeText(
+                this,
+                "File armed — tap your PC NFC sticker or another Bifrost phone!",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         BifrostRepository.init(applicationContext)
+        ShizukuHelper.init(applicationContext)
+        nfcAdapter = runCatching { NfcAdapter.getDefaultAdapter(this) }.getOrNull()
         enableEdgeToEdge()
+
+        lifecycleScope.launch {
+            NfcTapManager.readerActive.collect { active ->
+                updateNfcReaderMode(active && isActivityResumed)
+            }
+        }
 
         setContent {
             BifrostTheme {
@@ -71,8 +100,49 @@ class MainActivity : ComponentActivity() {
                         pendingFileTargetDeviceId = targetDeviceId
                         filePickerLauncher.launch(arrayOf("*/*"))
                     },
+                    onPickFileForNfcTap = {
+                        nfcStageFilePickerLauncher.launch(arrayOf("*/*"))
+                    },
                 )
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        ShizukuHelper.refreshStatus()
+        updateNfcReaderMode(NfcTapManager.readerActive.value)
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        updateNfcReaderMode(false)
+        super.onPause()
+    }
+
+    private fun updateNfcReaderMode(shouldEnable: Boolean) {
+        val adapter = nfcAdapter ?: return
+        if (shouldEnable == readerModeEnabled) return
+        if (shouldEnable) {
+            runCatching {
+                adapter.enableReaderMode(
+                    this,
+                    { tag -> NfcTapManager.onTagDiscovered(applicationContext, tag) },
+                    NfcAdapter.FLAG_READER_NFC_A or
+                        NfcAdapter.FLAG_READER_NFC_B or
+                        NfcAdapter.FLAG_READER_NFC_F or
+                        NfcAdapter.FLAG_READER_NFC_V or
+                        NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS,
+                    null,
+                )
+                readerModeEnabled = true
+            }
+        } else {
+            runCatching {
+                adapter.disableReaderMode(this)
+            }
+            readerModeEnabled = false
         }
     }
 
@@ -90,6 +160,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        updateNfcReaderMode(false)
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
